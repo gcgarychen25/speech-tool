@@ -192,20 +192,32 @@ def sync_agent_rules(
     return results
 
 
+def _default_pythonpath(data_root: Path) -> str:
+    current_src = data_root / "runtime" / "current" / "src"
+    if current_src.is_dir():
+        return str(current_src)
+    return str(Path(__file__).resolve().parent.parent)
+
+
 def build_mcp_server_entry(
     *,
     python_bin: str | None = None,
     data_root: Path | None = None,
     hub_root: Path | None = None,
+    pythonpath: str | None = None,
 ) -> dict[str, Any]:
     """Return a portable stdio MCP server config object for agent clients."""
     py = python_bin or sys.executable
+    resolved_data = (data_root or data_dir()).resolve()
+    resolved_hub = (hub_root or context_hub_dir()).resolve()
+    resolved_pypath = pythonpath or _default_pythonpath(resolved_data)
     return {
         "command": py,
         "args": ["-m", "speech_tool", "mcp"],
         "env": {
-            "SPEECH_TOOL_DATA_DIR": str((data_root or data_dir()).resolve()),
-            "SPEECH_TOOL_CONTEXT_HUB": str((hub_root or context_hub_dir()).resolve()),
+            "PYTHONPATH": resolved_pypath,
+            "SPEECH_TOOL_DATA_DIR": str(resolved_data),
+            "SPEECH_TOOL_CONTEXT_HUB": str(resolved_hub),
         },
     }
 
@@ -215,17 +227,22 @@ def render_agent_mcp_instructions(
     python_bin: str | None = None,
     data_root: Path | None = None,
     hub_root: Path | None = None,
+    pythonpath: str | None = None,
 ) -> dict[str, Any]:
     """Generate ready-to-use MCP config snippets for Antigravity, Cursor, Codex, Qoder."""
     entry = build_mcp_server_entry(
-        python_bin=python_bin, data_root=data_root, hub_root=hub_root
+        python_bin=python_bin,
+        data_root=data_root,
+        hub_root=hub_root,
+        pythonpath=pythonpath,
     )
     json_snippet = {"mcpServers": {"speech-context": entry}}
     codex_toml = (
         "[mcp_servers.speech-context]\n"
         f'command = {json.dumps(entry["command"])}\n'
         f'args = {json.dumps(entry["args"])}\n'
-        f'env = {{ SPEECH_TOOL_DATA_DIR = {json.dumps(entry["env"]["SPEECH_TOOL_DATA_DIR"])}, '
+        f'env = {{ PYTHONPATH = {json.dumps(entry["env"]["PYTHONPATH"])}, '
+        f'SPEECH_TOOL_DATA_DIR = {json.dumps(entry["env"]["SPEECH_TOOL_DATA_DIR"])}, '
         f'SPEECH_TOOL_CONTEXT_HUB = {json.dumps(entry["env"]["SPEECH_TOOL_CONTEXT_HUB"])} }}\n'
     )
     return {

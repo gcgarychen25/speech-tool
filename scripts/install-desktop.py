@@ -124,6 +124,12 @@ def main():
     domain = f"gui/{os.getuid()}"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     write_release_metadata(release, ROOT)
+    # Maintain a stable symlink so MCP configs survive release upgrades untouched.
+    current_link = runtime / "current"
+    tmp_link = runtime / f".current.{os.getpid()}"
+    tmp_link.unlink(missing_ok=True)
+    tmp_link.symlink_to(release)
+    os.replace(tmp_link, current_link)
     if plist.exists():
         if previous != config:
             if not args.replace_service or previous.get("Label") != LABEL or "speech_tool" not in previous.get("ProgramArguments", []):

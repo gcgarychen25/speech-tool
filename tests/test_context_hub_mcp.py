@@ -220,3 +220,18 @@ def test_agent_rule_sync_preserves_user_rules_and_mcp_propagates_preferences(tmp
     # Re-running sync_agent_rules in dry-run reports up_to_date
     dry = sync_agent_rules(hub, targets=targets, apply=False)
     assert all(row["status"] == "up_to_date" for row in dry)
+
+
+def test_mcp_config_includes_runtime_current_pythonpath(tmp_path):
+    from speech_tool.agent_sync import render_agent_mcp_instructions
+
+    current_src = tmp_path / "data" / "runtime" / "current" / "src"
+    current_src.mkdir(parents=True)
+    snippets = render_agent_mcp_instructions(
+        python_bin="/usr/bin/python3",
+        data_root=tmp_path / "data",
+        hub_root=tmp_path / "hub",
+    )
+    entry = snippets["json_mcp_config"]["mcpServers"]["speech-context"]
+    assert entry["env"]["PYTHONPATH"] == str(current_src.resolve())
+    assert "PYTHONPATH =" in snippets["codex_toml"]
