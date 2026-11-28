@@ -6,10 +6,12 @@ import time
 from typing import Optional, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+import json
+import queue
 
 from speech_tool.pipeline import PROVIDER_POLISH_FAILURES, Pipeline, CaptureConflict
 from speech_tool.polish_quality import polish_quality_issue
@@ -40,6 +42,14 @@ class CopyPayload(BaseModel):
 
 class NoteCreate(BaseModel):
     title: str = ""
+    privacy_scope: Literal["shared", "private"] = "shared"
+    capture_mode: str = "note"
+    source_device: str = "mac"
+
+
+class NoteMetaUpdate(BaseModel):
+    title: Optional[str] = None
+    privacy_scope: Optional[Literal["shared", "private"]] = None
 
 
 class NoteFinalUpdate(BaseModel):
@@ -55,6 +65,9 @@ class TurnDraftUpdate(BaseModel):
 class SessionCreate(BaseModel):
     course: str = ""
     title: str = ""
+    privacy_scope: Literal["shared", "private"] = "shared"
+    capture_mode: str = "lecture"
+    source_device: str = "mac"
 
 
 class SessionEnd(BaseModel):
@@ -68,6 +81,13 @@ class SessionPatch(BaseModel):
     course: Optional[str] = None
     title: Optional[str] = None
     draft_chunk_ids: Optional[list[str]] = None
+    privacy_scope: Optional[Literal["shared", "private"]] = None
+
+
+class InboxSnippetCreate(BaseModel):
+    title: str = "ChatGPT Memory Snippet"
+    text: str
+    tags: list[str] = Field(default_factory=lambda: ["chatgpt", "inbox"])
 
 
 class QuestionRequest(BaseModel):
@@ -131,6 +151,7 @@ class NoteView(BaseModel):
     cleanup_provider_failed_turns: int = 0
     empty_transcript_turns: int = 0
     noise_transcript_turns: int = 0
+    privacy_scope: str = "shared"
     turns: list[NoteTurnView] = Field(default_factory=list)
 
 
@@ -142,6 +163,7 @@ class SessionView(BaseModel):
     course: str
     title: str
     status: str
+    privacy_scope: str = "shared"
     chunk_count: int
     duration_seconds: float
     state: str
@@ -374,6 +396,7 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             cleanup_provider_failed_turns=cleanup_provider_failed,
             empty_transcript_turns=empty_transcript,
             noise_transcript_turns=noise_transcript,
+            privacy_scope=note.privacy_scope,
             turns=(
                 [turn_view(event.id, include_text=False) for event in turns]
                 if include_turns
@@ -505,6 +528,7 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             course=session.course,
             title=session.title,
             status=session.status,
+            privacy_scope=session.privacy_scope,
             chunk_count=len(session.chunk_ids),
             duration_seconds=duration,
             state=worst,
@@ -564,7 +588,87 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             "audio_archive_protocol": 1,
             "polish": polish,
             "calendar_helper": helper_present(),
+            "index": store.index.stats(),
         }
+
+    @app.get("/api/stream")
+    def event_stream(once: bool = False):
+        """Server-Sent Events stream replacing high-frequency client polling."""
+
+        def generate():
+            q = store.broadcaster.subscribe()
+            try:
+                hello = {"kind": "hello", "ts": round(time.time(), 3)}
+                yield f"event: connected\ndata: {json.dumps(hello)}\n\n"
+                if once:
+                    return
+                while True:
+                    try:
+                        payload = q.get(timeout=15.0)
+                        yield f"event: change\ndata: {json.dumps(payload)}\n\n"
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+            finally:
+                store.broadcaster.unsubscribe(q)
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/context/search")
+    def search_context_api(
+        q: str = Query(default=""),
+        kinds: Optional[str] = Query(default=None),
+        limit: int = Query(default=10, ge=1, le=50),
+    ):
+        kind_list = [k.strip() for k in (kinds or "").split(",") if k.strip()] or None
+        return {
+            "query": q,
+            "results": store.index.search(
+                q, kinds=kind_list, limit=limit, exclude_private=True
+            ),
+        }
+
+    @app.post("/api/context/inbox")
+    def ingest_context_inbox(body: InboxSnippetCreate):
+        from speech_tool.chatgpt_import import ingest_memory_snippet
+        from speech_tool.config import context_hub_dir
+        from speech_tool.context_hub import ContextHub
+
+        hub = ContextHub(context_hub_dir(), index=store.index)
+        try:
+            return ingest_memory_snippet(
+                body.text,
+                hub=hub,
+                index=store.index,
+                title=body.title,
+                tags=body.tags,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/distill")
+    def distill_session_api(session_id: str):
+        from speech_tool.config import context_hub_dir
+        from speech_tool.context_hub import ContextHub
+        from speech_tool.llm import OpenCodeGoClient, OpenCodeGoPolisher, resolve_opencode_api_key
+
+        try:
+            store.get_session(session_id)
+        except FileNotFoundError:
+            raise HTTPException(404, "Session not found")
+        hub = ContextHub(context_hub_dir(), index=store.index)
+        client = (
+            pipe.polisher.client
+            if isinstance(pipe.polisher, OpenCodeGoPolisher)
+            else (OpenCodeGoClient() if resolve_opencode_api_key() else None)
+        )
+        return hub.distill_session(store, session_id, llm_client=client)
 
     @app.get("/api/calendar/suggest")
     def calendar_suggest():
@@ -580,8 +684,25 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
 
     @app.post("/api/notes")
     def create_note(body: NoteCreate):
-        note = store.create_note(body.title)
+        note = store.create_note(
+            body.title,
+            privacy_scope=body.privacy_scope,
+            capture_mode=body.capture_mode,
+            source_device=body.source_device,
+        )
         return note_view(note.id, include_turns=True)
+
+    @app.patch("/api/notes/{note_id}/meta")
+    def update_note_meta(note_id: str, body: NoteMetaUpdate):
+        try:
+            store.update_note_meta(
+                note_id,
+                title=body.title,
+                privacy_scope=body.privacy_scope,
+            )
+            return note_view(note_id, include_turns=True)
+        except FileNotFoundError:
+            raise HTTPException(404, "Note not found")
 
     @app.get("/api/notes/{note_id}")
     def get_note(note_id: str):
@@ -687,7 +808,13 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
 
     @app.post("/api/sessions")
     def create_session(body: SessionCreate):
-        session = store.create_session(course=body.course, title=body.title)
+        session = store.create_session(
+            course=body.course,
+            title=body.title,
+            privacy_scope=body.privacy_scope,
+            capture_mode=body.capture_mode,
+            source_device=body.source_device,
+        )
         return session_view(session.id)
 
     @app.get("/api/sessions/{session_id}")

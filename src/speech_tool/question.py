@@ -108,6 +108,31 @@ def draft_question(
     if not confusion.strip() and not lecture.strip():
         raise ValueError("Type a confusion or wait until some lecture ASR exists.")
     polisher = polisher or default_polisher()
+    from speech_tool.llm import OpenCodeGoPolisher
+
+    if isinstance(polisher, OpenCodeGoPolisher):
+        prompt = build_question_prompt(confusion, lecture, memory, prior_question, refine, mode)
+        resp = polisher.client.complete(
+            [
+                {
+                    "role": "system",
+                    "content": "You refine a student's question verbatim. Return only the question.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            tier="fast",
+            timeout=QUESTION_TIMEOUT_SECONDS,
+            temperature=0.2,
+            scrub=True,
+        )
+        if resp.status != "ok" or not resp.text.strip():
+            return PolishResult(
+                text="",
+                model=resp.model,
+                version=resp.status or "empty",
+                detail=resp.detail,
+            )
+        return PolishResult(text=resp.text.strip(), model=resp.model, version="opencode_go")
     if not isinstance(polisher, OpencodePolisher):
         seed = confusion.strip() or "What is the main claim being made here?"
         if refine.strip() and prior_question.strip():

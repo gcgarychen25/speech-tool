@@ -12,6 +12,7 @@ from functools import wraps
 
 from speech_tool.config import events_dir, notes_dir, sessions_dir
 from speech_tool.corrections import build_correction
+from speech_tool.index import EventBroadcaster, SearchIndex
 from speech_tool.lexicon import course_key
 from speech_tool.transcript_quality import is_noise_transcript
 from speech_tool.models import EventState, LectureSession, NoteDocument, SpeechEvent
@@ -55,6 +56,44 @@ class EventStore:
         self.sessions_path = sessions_dir(root)
         self.notes_path = notes_dir(root)
         self._meta_lock = threading.RLock()
+        self.broadcaster = EventBroadcaster()
+        self.index = SearchIndex(root)
+        if self.index.is_empty() and (
+            any(self.events_path.iterdir())
+            or any(self.sessions_path.iterdir())
+            or any(self.notes_path.iterdir())
+        ):
+            self.index.rebuild_from_store(self)
+
+    def find_event_by_capture_id(self, capture_id: str) -> SpeechEvent | None:
+        event_id = self.index.find_event_id_by_capture_id(capture_id)
+        if event_id:
+            try:
+                return self.get(event_id)
+            except FileNotFoundError:
+                pass
+        return None
+
+    def _sync_session_index(self, session_id: str) -> None:
+        try:
+            session = self.get_session(session_id)
+        except FileNotFoundError:
+            return
+        parts = [
+            self.session_polished_text(session_id),
+            self.read_listener_notes(session_id),
+        ]
+        body = "\n\n".join(p.strip() for p in parts if p and p.strip())
+        self.index.upsert_session(session, body=body)
+
+    def _sync_note_index(self, note_id: str) -> None:
+        try:
+            note = self.get_note(note_id)
+        except FileNotFoundError:
+            return
+        path = self.note_final_path(note_id)
+        body = path.read_text(encoding="utf-8") if path.exists() else ""
+        self.index.upsert_note(note, body=body)
 
     def _dir(self, event_id: str) -> Path:
         return self.events_path / event_id
@@ -140,8 +179,20 @@ class EventStore:
     def _note_dir(self, note_id: str) -> Path:
         return self.notes_path / note_id
 
-    def create_note(self, title: str = "") -> NoteDocument:
-        note = NoteDocument(title=title.strip())
+    def create_note(
+        self,
+        title: str = "",
+        *,
+        privacy_scope: str = "shared",
+        capture_mode: str = "note",
+        source_device: str = "mac",
+    ) -> NoteDocument:
+        note = NoteDocument(
+            title=title.strip(),
+            privacy_scope=privacy_scope,
+            capture_mode=capture_mode,
+            source_device=source_device,
+        )
         if not note.title:
             note.title = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
         dest = self._note_dir(note.id)
@@ -149,6 +200,23 @@ class EventStore:
         self._write_note(note)
         self._write_note_final(note.id, "")
         return note
+
+    def update_note_meta(
+        self,
+        note_id: str,
+        *,
+        title: str | None = None,
+        privacy_scope: str | None = None,
+    ) -> NoteDocument:
+        with self._meta_lock:
+            note = self.get_note(note_id)
+            if title is not None:
+                note.title = title.strip()
+            if privacy_scope in {"shared", "private"}:
+                note.privacy_scope = privacy_scope
+            self.save_note(note)
+            self._sync_note_index(note_id)
+            return note
 
     def get_note(self, note_id: str) -> NoteDocument:
         with self._meta_lock:
@@ -172,6 +240,12 @@ class EventStore:
         tmp = path.with_suffix(".txt.tmp")
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(path)
+        try:
+            note = self.get_note(note_id)
+            self.index.upsert_note(note, body=text)
+        except FileNotFoundError:
+            pass
+        self.broadcaster.publish("note", note_id)
 
     def _seed_note_final(self, note: NoteDocument) -> tuple[NoteDocument, str]:
         path = self.note_final_path(note.id)
@@ -279,8 +353,16 @@ class EventStore:
         event.turn_index = turn_index
 
     def _ensure_legacy_notes(self) -> None:
+        legacy_ids = self.index.legacy_note_event_ids()
+        if not legacy_ids:
+            return
         with self._meta_lock:
-            for event in self.list_events():
+            for event_id in legacy_ids:
+                try:
+                    event = self.get(event_id)
+                except FileNotFoundError:
+                    self.index.delete_event(event_id)
+                    continue
                 if event.kind not in {"note", "note_turn"}:
                     continue
                 note_id = event.note_id or event.id
@@ -336,6 +418,8 @@ class EventStore:
             if self._dir(event_id).exists():
                 self.delete(event_id)
         shutil.rmtree(self._note_dir(note_id))
+        self.index.delete_note(note_id)
+        self.broadcaster.publish("note", note_id, "deleted")
 
     def _write_note(self, note: NoteDocument) -> None:
         path = self._note_dir(note.id) / NOTE_JSON
@@ -345,6 +429,8 @@ class EventStore:
             encoding="utf-8",
         )
         tmp.replace(path)
+        self.index.upsert_note(note)
+        self.broadcaster.publish("note", note.id)
 
     def audio_path(self, event: SpeechEvent) -> Path:
         original = self._dir(event.id) / event.audio_filename
@@ -362,11 +448,23 @@ class EventStore:
     def write_raw_transcript(self, event_id: str, text: str) -> None:
         self._assert_audio_intact(event_id)
         self.raw_transcript_path(event_id).write_text(text, encoding="utf-8")
+        event = self.get(event_id)
+        if event.session_id:
+            self._sync_session_index(event.session_id)
+        elif event.kind == "note":
+            self.index.upsert_event(event, body=text)
+        self.broadcaster.publish("event", event_id)
 
     @session_locked
     def write_polished_transcript(self, event_id: str, text: str) -> None:
         self._assert_audio_intact(event_id)
         self._versioned_text(self.polished_transcript_path(event_id), text)
+        event = self.get(event_id)
+        if event.session_id:
+            self._sync_session_index(event.session_id)
+        elif event.kind == "note":
+            self.index.upsert_event(event, body=text)
+        self.broadcaster.publish("event", event_id)
 
     def edited_transcript_path(self, event_id: str) -> Path:
         return self._dir(event_id) / EDITED_TRANSCRIPT
@@ -619,6 +717,8 @@ class EventStore:
 
     def delete(self, event_id: str) -> None:
         shutil.rmtree(self._dir(event_id))
+        self.index.delete_event(event_id)
+        self.broadcaster.publish("event", event_id, "deleted")
 
     def interrupt_inflight(self) -> list[SpeechEvent]:
         recovered = []
@@ -667,12 +767,70 @@ class EventStore:
             encoding="utf-8",
         )
         tmp.replace(path)
+        self.index.upsert_event(event)
+        self.broadcaster.publish("event", event.id)
+
+    def effective_privacy_scope(self, event_id: str) -> str:
+        event = self.get(event_id)
+        if event.privacy_scope == "private":
+            return "private"
+        if event.session_id:
+            try:
+                if self.get_session(event.session_id).privacy_scope == "private":
+                    return "private"
+            except FileNotFoundError:
+                pass
+        if event.note_id:
+            try:
+                if self.get_note(event.note_id).privacy_scope == "private":
+                    return "private"
+            except FileNotFoundError:
+                pass
+        return "shared"
+
+    def session_previous_chunk_tail(
+        self, session_id: str, chunk_index: int | None, limit: int = 600
+    ) -> str:
+        if chunk_index is None or chunk_index <= 0:
+            return ""
+        try:
+            chunks = self.session_chunks(session_id)
+        except (FileNotFoundError, ValueError):
+            return ""
+        previous = [
+            e
+            for e in chunks
+            if e.chunk_index is not None and e.chunk_index < chunk_index
+        ]
+        for candidate in reversed(previous):
+            text = (
+                self.current_polished_transcript(candidate.id)
+                or self.read_raw_transcript(candidate.id)
+                or ""
+            ).strip()
+            if text and not is_noise_transcript(text, candidate.duration_seconds or 0):
+                return text[-limit:]
+        return ""
 
     def _session_dir(self, session_id: str) -> Path:
         return self.sessions_path / session_id
 
-    def create_session(self, course: str = "", title: str = "") -> LectureSession:
-        session = LectureSession(course=course.strip(), title=title.strip())
+    def create_session(
+        self,
+        course: str = "",
+        title: str = "",
+        *,
+        privacy_scope: str = "shared",
+        capture_mode: str = "lecture",
+        source_device: str = "mac",
+    ) -> LectureSession:
+        session = LectureSession(
+            course=course.strip(),
+            title=title.strip(),
+            privacy_scope=privacy_scope,
+            capture_mode=capture_mode,
+            source_device=source_device,
+        )
         if not session.title:
             session.title = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
         dest = self._session_dir(session.id)
@@ -761,6 +919,8 @@ class EventStore:
     def delete_session(self, session_id: str) -> None:
         self.get_session(session_id)
         shutil.rmtree(self._session_dir(session_id))
+        self.index.delete_session(session_id)
+        self.broadcaster.publish("session", session_id, "deleted")
 
     def session_display_text(self, session_id: str) -> str:
         session = self.get_session(session_id)
@@ -790,7 +950,8 @@ class EventStore:
         return sorted(events, key=lambda e: (e.chunk_index if e.chunk_index is not None else 10**9, e.created_at, e.id))
 
     def patch_session(self, session_id: str, *, text=None, listener_notes=None,
-                      course=None, title=None, draft_chunk_ids=None, base_revision=None):
+                      course=None, title=None, draft_chunk_ids=None, base_revision=None,
+                      privacy_scope=None):
         with self._meta_lock:
             session = self.get_session(session_id)
             if base_revision is not None and session.revision != base_revision:
@@ -801,9 +962,10 @@ class EventStore:
                 self.write_session_edited(session_id, text, draft_chunk_ids)
             if listener_notes is not None:
                 self.write_listener_notes(session_id, listener_notes)
-            session = self.update_session_meta(session_id, course, title)
+            session = self.update_session_meta(session_id, course, title, privacy_scope=privacy_scope)
             session.revision += 1
             self._write_session(session)
+            self._sync_session_index(session_id)
             return session
 
     def _versioned_text(self, path: Path, text: str) -> None:
@@ -877,6 +1039,7 @@ class EventStore:
     def write_listener_notes(self, session_id: str, text: str) -> None:
         self.get_session(session_id)
         self._versioned_text(self.listener_notes_path(session_id), text)
+        self._sync_session_index(session_id)
 
     def questions_path(self, session_id: str) -> Path:
         return self._session_dir(session_id) / QUESTIONS_JSONL
@@ -939,13 +1102,19 @@ class EventStore:
 
     @session_locked
     def update_session_meta(
-        self, session_id: str, course: str | None = None, title: str | None = None
+        self,
+        session_id: str,
+        course: str | None = None,
+        title: str | None = None,
+        privacy_scope: str | None = None,
     ) -> LectureSession:
         session = self.get_session(session_id)
         if course is not None:
             session.course = course.strip()
         if title is not None:
             session.title = title.strip()
+        if privacy_scope in {"shared", "private"}:
+            session.privacy_scope = privacy_scope
         self._write_session(session)
         return session
 
@@ -981,6 +1150,8 @@ class EventStore:
             encoding="utf-8",
         )
         tmp.replace(path)
+        self.index.upsert_session(session)
+        self.broadcaster.publish("session", session.id)
 
 
 def sha256_file(path: Path) -> str:

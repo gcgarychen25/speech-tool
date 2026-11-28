@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -46,6 +46,10 @@ class SpeechEvent(BaseModel):
     turn_index: Optional[int] = None
     session_id: Optional[str] = None
     chunk_index: Optional[int] = None
+    privacy_scope: Literal["shared", "private"] = "shared"
+    capture_mode: str = "web"
+    source_device: str = "mac"
+    active_app: Optional[str] = None
 
     def derived_state(self) -> EventState:
         if self.asr_status == "pending":
@@ -76,6 +80,9 @@ class LectureSession(BaseModel):
     status: str = "open"
     chunk_ids: list[str] = Field(default_factory=list)
     draft_chunk_ids: list[str] = Field(default_factory=list)
+    privacy_scope: Literal["shared", "private"] = "shared"
+    capture_mode: str = "lecture"
+    source_device: str = "mac"
 
 
 class NoteDocument(BaseModel):
@@ -90,3 +97,6 @@ class NoteDocument(BaseModel):
     turn_ids: list[str] = Field(default_factory=list)
     merged_turn_ids: list[str] = Field(default_factory=list)
     final_revision: int = 0
+    privacy_scope: Literal["shared", "private"] = "shared"
+    capture_mode: str = "note"
+    source_device: str = "mac"

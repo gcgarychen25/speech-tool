@@ -1268,10 +1268,11 @@ function resetNoteEditor() {
   clearNoteBtn.disabled = true;
 }
 async function createAndSelectNote() {
+  const scope = el("privateScope")?.checked ? "private" : "shared";
   const note = await api("/api/notes", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: "" }),
+    body: JSON.stringify({ title: "", privacy_scope: scope }),
   });
   state.selectedKind = "note";
   state.selectedId = note.id;
@@ -1655,12 +1656,16 @@ async function prepareRecordingTarget(options = {}) {
       // New lecture from Control-Option-L must keep Calendar, not the prior session's course.
       force: Boolean(forceNew),
     });
+    const scope = el("privateScope")?.checked ? "private" : "shared";
+    const captureMode = el("audioSource")?.value === "meeting" ? "meeting" : "lecture";
     const session = await api("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         course: courseEl.value || "",
         title: lectureSessionTitle(),
+        privacy_scope: scope,
+        capture_mode: captureMode,
       }),
     });
     state.selectedKind = "session";
@@ -2967,9 +2972,51 @@ sync().then(async () => {
     setStatus('Ready for your meeting. Click Record to authorize meeting audio sharing.');
   } else startRecording({ forceLecture: true, forceNew: true, courseHint: bootCourse || courseEl.value });
 });
+let sseConnected = false;
+let sseSyncTimer = null;
+if (typeof EventSource !== "undefined") {
+  try {
+    const stream = new EventSource("/api/stream");
+    stream.addEventListener("connected", () => { sseConnected = true; });
+    stream.addEventListener("change", () => {
+      if (sseSyncTimer) return;
+      sseSyncTimer = setTimeout(() => {
+        sseSyncTimer = null;
+        if (hasPending() || state.recording) sync();
+      }, 150);
+    });
+    stream.onerror = () => { sseConnected = false; };
+  } catch (_) {}
+}
+let pollCounter = 0;
 setInterval(() => {
+  pollCounter += 1;
+  // When SSE is connected, drop fallback polling to once every 5s; otherwise keep 500ms.
+  if (sseConnected && pollCounter % 10 !== 0) return;
   if (hasPending() || state.recording) sync();
 }, 500);
+const privateScopeEl = el("privateScope");
+if (privateScopeEl) {
+  privateScopeEl.addEventListener("change", async () => {
+    const scope = privateScopeEl.checked ? "private" : "shared";
+    if (!state.selectedId) return;
+    try {
+      if (state.mode === "lecture") {
+        await api(`/api/sessions/${state.selectedId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ privacy_scope: scope }),
+        });
+      } else {
+        await api(`/api/notes/${state.selectedId}/meta`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ privacy_scope: scope }),
+        });
+      }
+    } catch (_) {}
+  });
+}
 const channel = new BroadcastChannel("speech-tool");
 const boot = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 channel.onmessage = () => {}; // Never close a tab holding recordings or edits.

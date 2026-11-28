@@ -411,8 +411,8 @@
           </div>
         </section>
         <section class="workspace" id="lectureWorkspace">
-          <input id="course" list="courses" placeholder="Course (choose once per lecture)" autocomplete="off" />
-          <datalist id="courses"><option value="CS 5777 / CS 4787"><option value="CS 5470"><option value="CS 5416 / CS 4414"><option value="CS 6758"><option value="CS 5672"><option value="Marin"></datalist>
+          <input id="course" list="courses" placeholder="Course / topic (choose once per session)" autocomplete="off" />
+          <datalist id="courses"></datalist>
           <div class="health-panel" id="lectureHealth" role="status" aria-live="polite">
             <strong id="lectureHealthTitle">Ready to record</strong>
             <p id="lectureHealthDetail">Audio is saved before transcription. AI cleanup is optional.</p>
@@ -475,6 +475,9 @@
             <option value="microphone">Microphone · classroom</option>
             <option value="meeting">Meeting audio + microphone</option>
           </select>
+          <label style="margin-left:10px;font-size:12px;color:var(--muted);cursor:pointer;">
+            <input type="checkbox" id="privateScope" /> Private (never send to cloud)
+          </label>
           <p id="captureHint" class="status"></p>
           <div id="audioMeters" hidden>
             <label>Microphone <meter id="micLevel" min="0" max="1" value="0"></meter></label>

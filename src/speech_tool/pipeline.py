@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import heapq
+import inspect
 import threading
 import logging
 import time
@@ -81,12 +83,13 @@ class Pipeline:
 
     def polish_provider_status(self) -> dict:
         remaining = max(0.0, self._polish_cooldown_until - time.monotonic())
+        active_model = getattr(self.polisher, "model", None) or OPENCODE_MODEL
         return {
             "available": remaining <= 0,
             "cooldown_remaining_seconds": int(remaining),
             "consecutive_failures": self._polish_fail_streak,
             "last_detail": self._polish_provider_detail,
-            "model": OPENCODE_MODEL,
+            "model": active_model,
         }
 
     def clear_polish_cooldown(self) -> None:
@@ -138,15 +141,14 @@ class Pipeline:
             with self.store._meta_lock:
                 self.store.get_session(session_id)
                 if capture_id:
-                    import hashlib
-                    for existing in self.store.list_events():
-                        if existing.capture_id == capture_id:
-                            if existing.session_id != session_id or existing.audio_sha256 != hashlib.sha256(audio_bytes).hexdigest():
-                                raise CaptureConflict("Capture ID already used for different audio")
-                            if existing.chunk_index != chunk_index:
-                                raise CaptureConflict("Capture ID already used for another chunk index")
-                            self.store.attach_chunk(session_id, existing.id)
-                            return existing.id
+                    existing = self.store.find_event_by_capture_id(capture_id)
+                    if existing is not None:
+                        if existing.session_id != session_id or existing.audio_sha256 != hashlib.sha256(audio_bytes).hexdigest():
+                            raise CaptureConflict("Capture ID already used for different audio")
+                        if existing.chunk_index != chunk_index:
+                            raise CaptureConflict("Capture ID already used for another chunk index")
+                        self.store.attach_chunk(session_id, existing.id)
+                        return existing.id
                 validate_duration(duration, LECTURE_CHUNK_SECONDS)
                 if chunk_index is not None:
                     if not 0 <= chunk_index < 10000:
@@ -522,6 +524,18 @@ class Pipeline:
                     last_error=None,
                 )
                 return
+            privacy_scope = self.store.effective_privacy_scope(event_id)
+            if privacy_scope == "private":
+                # Private (local-only) recordings never leave the Mac.
+                self._update_event(
+                    event_id,
+                    polish_status="completed",
+                    polished_revision=revision,
+                    lm_model="none",
+                    lm_version="private_local_only",
+                    last_error=None,
+                )
+                return
             timeout = (
                 LECTURE_POLISH_TIMEOUT_SECONDS
                 if event.kind == "lecture_chunk"
@@ -564,8 +578,28 @@ class Pipeline:
         for attempt in range(attempts):
             started = time.monotonic()
             try:
-                course_args = {"course": self.store.get_session(event.session_id).course} if event.session_id and isinstance(self.polisher, OpencodePolisher) else {}
-                result = self.polisher.polish(raw, timeout=timeout, **course_args)
+                extra_kwargs: dict = {}
+                try:
+                    sig = inspect.signature(self.polisher.polish)
+                    params = sig.parameters
+                    accepts_var = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    )
+                except (TypeError, ValueError):
+                    params = {}
+                    accepts_var = False
+                if event.session_id and ("course" in params or accepts_var):
+                    extra_kwargs["course"] = self.store.get_session(event.session_id).course
+                if event.session_id and ("previous_tail" in params or accepts_var):
+                    tail = self.store.session_previous_chunk_tail(
+                        event.session_id, event.chunk_index
+                    )
+                    if tail:
+                        extra_kwargs["previous_tail"] = tail
+                if "privacy_scope" in params or accepts_var:
+                    extra_kwargs["privacy_scope"] = privacy_scope
+                result = self.polisher.polish(raw, timeout=timeout, **extra_kwargs)
                 last_error = None
                 issue = polish_quality_issue(raw, result.text) if result.version not in SOFT_POLISH_FAILURES else None
                 if issue:

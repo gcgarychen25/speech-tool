@@ -9,6 +9,35 @@ _LEXICON_PATH = Path(__file__).resolve().parents[2] / "docs" / "asr_lexicon.json
 
 
 @lru_cache(maxsize=1)
+def load_course_aliases() -> dict[str, tuple[str, ...]]:
+    """Load optional personal course aliases from ignored local config or data_dir."""
+    from speech_tool.config import data_dir
+
+    candidates = [
+        data_dir() / "course_map.json",
+        _LEXICON_PATH.with_name("course_map.local.json"),
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        raw_aliases = payload.get("aliases") if isinstance(payload, dict) else None
+        if isinstance(raw_aliases, dict):
+            parsed: dict[str, tuple[str, ...]] = {}
+            for key, vals in raw_aliases.items():
+                if isinstance(vals, list):
+                    parsed[str(key)] = tuple(str(v).lower() for v in vals if str(v).strip())
+                elif isinstance(vals, str) and vals.strip():
+                    parsed[str(key)] = (vals.strip().lower(),)
+            if parsed:
+                return parsed
+    return {}
+
+
+@lru_cache(maxsize=1)
 def load_lexicon() -> list[dict]:
     if not _LEXICON_PATH.exists():
         return []
@@ -19,15 +48,13 @@ def load_lexicon() -> list[dict]:
 
 NOTE_PROMPT = (
     "Mandarin in Simplified Chinese mixed with English. "
-    "Terms: Whisper, ASR, CUDA, KV cache, DeepSeek, Perlmutter."
+    "Terms: Whisper, ASR, CUDA, KV cache, DeepSeek."
 )
 
 
 def course_key(course: str) -> str:
     value = re.sub(r"[^a-z0-9]", "", course.lower())
-    for key, aliases in {"cs4787": ("4787", "5777"), "systemsllm": ("5470", "systemsllm"),
-                         "rust": ("5416", "4414", "rust"), "robotics": ("6758",),
-                         "frontiercv": ("5672", "frontiercv"), "marin": ("marin",)}.items():
+    for key, aliases in load_course_aliases().items():
         if any(alias in value for alias in aliases):
             return key
     return value

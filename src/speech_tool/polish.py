@@ -54,10 +54,25 @@ PROVIDER_ERROR_DETAIL = (
 )
 
 
-def build_polish_prompt(raw_text: str, course: str | None = None) -> str:
+def build_polish_prompt(
+    raw_text: str,
+    course: str | None = None,
+    previous_tail: str | None = None,
+) -> str:
+    prev = (previous_tail or "").strip()
+    context_block = ""
+    if prev:
+        context_block = (
+            "Read-only trailing context from the preceding audio chunk "
+            "(for terminology and continuity only; do not repeat or rewrite it):\n"
+            "<previous_context>\n"
+            + prev[-800:]
+            + "\n</previous_context>\n\n"
+        )
     return (
         POLISH_PROMPT
         + polish_lexicon_block(course)
+        + context_block
         + "<transcript>\n"
         + raw_text
         + "\n</transcript>\n"
@@ -234,11 +249,32 @@ def run_opencode(prompt: str, timeout: float) -> PolishResult:
 
 
 class OpencodePolisher(Polisher):
-    def polish(self, raw_text: str, timeout: float | None = None, course: str | None = None) -> PolishResult:
+    def polish(
+        self,
+        raw_text: str,
+        timeout: float | None = None,
+        course: str | None = None,
+        previous_tail: str | None = None,
+        privacy_scope: str = "shared",
+    ) -> PolishResult:
         if not raw_text.strip():
             return PolishResult(text="", model="none", version="no_speech")
+        if privacy_scope == "private":
+            return PolishResult(
+                text=raw_text.strip(),
+                model="none",
+                version="private_local_only",
+                detail="Marked private (local-only); skipped external cleanup",
+            )
+        from speech_tool.config import privacy_blocklist_path
+        from speech_tool.privacy import PrivacyScrubber
+
+        scrubbed = PrivacyScrubber.from_file(privacy_blocklist_path()).scrub(raw_text)
         limit = POLISH_TIMEOUT_SECONDS if timeout is None else timeout
-        result = run_opencode(build_polish_prompt(raw_text, course), limit)
+        result = run_opencode(
+            build_polish_prompt(scrubbed.scrubbed_text, course, previous_tail=previous_tail),
+            limit,
+        )
         if result.version == "opencode" and (
             (len(raw_text) > 500 and len(result.text) < len(raw_text) * 0.25)
             or re.search(r"(?i)(?:saved|wrote|created|written).{0,60}(?:transcript|\.md|\.txt)|(?:已保存|已写入|保存到).{0,60}(?:文件|\.md|\.txt)", result.text)
@@ -291,9 +327,19 @@ def _extract_opencode_text(stdout: str) -> str:
 
 
 def default_polisher() -> Polisher:
-    kind = os.environ.get("SPEECH_TOOL_POLISHER", DEFAULT_POLISHER)
+    raw_kind = os.environ.get("SPEECH_TOOL_POLISHER", "").strip()
+    kind = raw_kind or DEFAULT_POLISHER
     if kind == "passthrough":
         return PassthroughPolisher()
     if kind == "fail":
         return FailingPolisher()
+    if kind in {"opencode-go", "opencode_go"}:
+        from speech_tool.llm import OpenCodeGoPolisher
+
+        return OpenCodeGoPolisher()
+    if not raw_kind:
+        from speech_tool.llm import OpenCodeGoPolisher, resolve_opencode_api_key
+
+        if resolve_opencode_api_key():
+            return OpenCodeGoPolisher()
     return OpencodePolisher()

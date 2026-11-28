@@ -131,3 +131,13 @@ Under `~/Library/Application Support/SpeechTool/`:
 - `events/<id>/` — `audio.*` (never overwritten), `transcript.raw.txt`, `transcript.polished.txt`, `event.json`
 - `notes/<id>/` — `note.json`, `note.final.edited.txt` (canonical draft; Clear empties this only)
 - `sessions/<id>/` — lecture chunks, `listener_notes.txt`, `questions.jsonl`, and after recording `transcript.raw.txt` (assembled full ASR snapshot; use **Copy transcript path** in the UI)
+- `index.sqlite` — derived SQLite WAL + FTS5 (`trigram`) search index (Mac-local, rebuildable with `speech-tool reindex`)
+
+## Personal Context Hub & Multi-Agent Sharing
+
+Distilled personal context lives outside this source repo in a unified local Git workspace (default `~/PersonalContext`, override with `SPEECH_TOOL_CONTEXT_HUB`), backed up to a private Git remote if configured. Raw audio, unredacted raw transcripts, and `index.sqlite` stay strictly Mac-local.
+
+- **Direct OpenCode Go HTTP + local scrubbing:** Set `OPENCODE_API_KEY` (or `SPEECH_TOOL_OPENCODE_API_KEY`) to route polishing and distillation directly to `https://opencode.ai/zen/go/v1/chat/completions` instead of spawning the `opencode` CLI per chunk. Secrets, tokens, emails, home paths, and custom terms in `privacy_blocklist.json` are scrubbed locally before outbound calls. Mark any confidential recording **Private (never send to cloud)** to keep it strictly local and invisible to MCP.
+- **Localhost MCP server & cross-agent preference sync:** Run `speech-tool setup-agents` (dry-run; add `--apply` to sync) to initialize the hub, print MCP configs for Antigravity, Cursor, Codex, and Qoder (`speech-tool mcp`), and sync the fenced personal profile block into each agent's global rules file. When any agent calls `update_my_preference`, the hub commits atomically to Git (undo via `speech-tool revert-context <sha>`) and refreshes all configured agents immediately.
+- **ChatGPT Data Export importer:** Run `speech-tool import-chatgpt /path/to/export.zip` (dry-run by default; add `--apply` to index locally and distill into the hub). Quick memory snippets can also be posted to `POST /api/context/inbox`.
+- **Reindex & manual session distillation:** `speech-tool reindex` rebuilds `index.sqlite` from immutable files + hub markdown; `speech-tool distill <session_id>` distills a non-private session into `capsules/`.

@@ -18,6 +18,15 @@ OPENCODE_BIN = os.environ.get("SPEECH_TOOL_OPENCODE_BIN", "opencode")
 OPENCODE_MODEL = os.environ.get(
     "SPEECH_TOOL_OPENCODE_MODEL", "opencode/mimo-v2.6-flash-free"
 )
+OPENCODE_GO_BASE_URL = os.environ.get(
+    "SPEECH_TOOL_OPENCODE_GO_URL", "https://opencode.ai/zen/go/v1"
+)
+OPENCODE_GO_FAST_MODEL = os.environ.get(
+    "SPEECH_TOOL_LLM_FAST_MODEL", "deepseek-v4.1-flash"
+)
+OPENCODE_GO_DEEP_MODEL = os.environ.get(
+    "SPEECH_TOOL_LLM_DEEP_MODEL", "deepseek-v4-pro"
+)
 POLISH_TIMEOUT_SECONDS = float(os.environ.get("SPEECH_TOOL_POLISH_TIMEOUT", "20"))
 LECTURE_POLISH_TIMEOUT_SECONDS = float(
     os.environ.get("SPEECH_TOOL_LECTURE_POLISH_TIMEOUT", "120")
@@ -56,3 +65,22 @@ def notes_dir(root: Path | None = None) -> Path:
     path = (root or data_dir()) / "notes"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def index_db_path(root: Path | None = None) -> Path:
+    return (root or data_dir()) / "index.sqlite"
+
+
+def privacy_blocklist_path(root: Path | None = None) -> Path:
+    return (root or data_dir()) / "privacy_blocklist.json"
+
+
+def agent_sync_config_path(root: Path | None = None) -> Path:
+    return (root or data_dir()) / "agents.json"
+
+
+def context_hub_dir() -> Path:
+    override = os.environ.get("SPEECH_TOOL_CONTEXT_HUB", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return (Path.home() / "PersonalContext").resolve()
