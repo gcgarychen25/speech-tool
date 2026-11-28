@@ -332,6 +332,15 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
         )
 
     def note_view(note_id: str, include_turns: bool = False) -> NoteView:
+        provider = pipe.polish_provider_status()
+        if not include_turns:
+            cached = store.index.get_note_summary(note_id)
+            if cached is not None:
+                cached["cleanup_provider_available"] = bool(provider.get("available", True))
+                cached["cleanup_cooldown_seconds"] = int(
+                    provider.get("cooldown_remaining_seconds") or 0
+                )
+                return NoteView.model_validate(cached)
         note = store.get_note(note_id)
         turns = [store.get(event_id) for event_id in note.turn_ids]
         duration = sum(event.duration_seconds or 0 for event in turns)
@@ -378,8 +387,7 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
         final_revision = note.final_revision
         if include_turns:
             final_text, final_revision = store.read_note_final(note_id)
-        provider = pipe.polish_provider_status()
-        return NoteView(
+        result = NoteView(
             id=note.id,
             created_at=note.created_at,
             updated_at=note.updated_at,
@@ -403,11 +411,25 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
                 else []
             ),
         )
+        if not include_turns:
+            store.index.set_note_summary(note_id, result.model_dump())
+        return result
 
     def session_view(session_id: str, include_text: bool = False) -> SessionView:
+        provider = pipe.polish_provider_status()
+        if not include_text:
+            cached = store.index.get_session_summary(session_id)
+            if cached is not None:
+                cached["cleanup_provider_available"] = bool(provider.get("available", True))
+                cached["cleanup_cooldown_seconds"] = int(
+                    provider.get("cooldown_remaining_seconds") or 0
+                )
+                cached["cleanup_provider_detail"] = provider.get("last_detail")
+                return SessionView.model_validate(cached)
         session = store.get_session(session_id)
         chunks = []
         chunk_views: list[SessionChunkView] = []
+        chunk_data_by_id: dict[str, tuple] = {}
         duration = 0.0
         last_error = None
         worst = "completed"
@@ -431,8 +453,12 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             raw = store.read_raw_transcript(event.id) or ''
             noise = bool(raw.strip()) and is_noise_transcript(raw, event.duration_seconds or 0)
             heard = bool(raw.strip()) and not noise
-            cleaned = store.current_polished_transcript(event.id) or '' if heard else ''
+            cleaned = ''
+            if heard and event.transcript_revision == event.polished_revision:
+                cleaned = store.read_polished_transcript(event.id) or ''
             issue = polish_quality_issue(raw, cleaned) if heard and cleaned else None
+            if event.id not in chunk_data_by_id:
+                chunk_data_by_id[event.id] = (event, raw, cleaned, noise, issue)
             transcribed += int(event.asr_status == 'completed' and heard)
             empty_transcript += int(event.asr_status == 'completed' and not raw.strip())
             noise_transcript += int(event.asr_status == 'completed' and noise)
@@ -496,8 +522,28 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             polish_status = "running"
         else:
             polish_status = "pending"
-        raw_text = store.session_raw_text(session_id)
-        polished_text = store.session_polished_text(session_id)
+        ordered = sorted(
+            chunk_data_by_id.values(),
+            key=lambda item: (
+                item[0].chunk_index if item[0].chunk_index is not None else 10**9,
+                item[0].created_at,
+                item[0].id,
+            ),
+        )
+        raw_parts: list[str] = []
+        polished_parts: list[str] = []
+        draft_ids: list[str] = []
+        for ev, raw, cleaned, noise, issue in ordered:
+            if raw.strip():
+                raw_parts.append(raw.strip())
+            if not is_noise_transcript(raw, ev.duration_seconds or 0):
+                if raw:
+                    draft_ids.append(ev.id)
+                chosen = raw if issue else (cleaned or raw)
+                if chosen.strip():
+                    polished_parts.append(chosen.strip())
+        raw_text = "\n\n".join(raw_parts).strip()
+        polished_text = "\n\n".join(polished_parts).strip()
         polish_available = bool(
             polish_status == "completed"
             and polished_text
@@ -516,11 +562,10 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
         polish_ready = bool(
             polish_available and polished_text.strip() != raw_text.strip()
         )
-        provider = pipe.polish_provider_status()
         next_index = max(indices, default=-1) + 1
         expected = max(session.expected_chunk_count, next_index)
         present = set(indices)
-        return SessionView(
+        result = SessionView(
             revision=session.revision,
             id=session.id,
             created_at=session.created_at,
@@ -560,13 +605,12 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             latest_question=store.latest_question(session_id) if include_text else None,
             latest_question_suggestion=store.latest_question_suggestion(session_id) if include_text else None,
             chunks=chunk_views,
-            draft_chunk_ids=[
-                e.id for e in store.session_chunks(session_id)
-                if (raw := store.read_raw_transcript(e.id))
-                and not is_noise_transcript(raw, e.duration_seconds or 0)
-            ],
+            draft_chunk_ids=draft_ids,
             last_error=last_error,
         )
+        if not include_text:
+            store.index.set_session_summary(session_id, result.model_dump())
+        return result
 
     @app.get("/", response_class=HTMLResponse)
     def index():
@@ -680,7 +724,23 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
 
     @app.get("/api/notes")
     def list_notes():
-        return [note_view(note.id) for note in store.list_notes()]
+        store._ensure_legacy_notes()
+        provider = pipe.polish_provider_status()
+        rows = store.index.list_note_summary_rows()
+        out: list[NoteView] = []
+        for note_id, cached in rows:
+            if cached is not None:
+                cached["cleanup_provider_available"] = bool(provider.get("available", True))
+                cached["cleanup_cooldown_seconds"] = int(
+                    provider.get("cooldown_remaining_seconds") or 0
+                )
+                out.append(NoteView.model_validate(cached))
+            else:
+                try:
+                    out.append(note_view(note_id))
+                except FileNotFoundError:
+                    store.index.delete_note(note_id)
+        return out
 
     @app.post("/api/notes")
     def create_note(body: NoteCreate):
@@ -804,7 +864,23 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
 
     @app.get("/api/sessions")
     def list_sessions():
-        return [session_view(s.id) for s in store.list_sessions()]
+        provider = pipe.polish_provider_status()
+        rows = store.index.list_session_summary_rows()
+        out: list[SessionView] = []
+        for session_id, cached in rows:
+            if cached is not None:
+                cached["cleanup_provider_available"] = bool(provider.get("available", True))
+                cached["cleanup_cooldown_seconds"] = int(
+                    provider.get("cooldown_remaining_seconds") or 0
+                )
+                cached["cleanup_provider_detail"] = provider.get("last_detail")
+                out.append(SessionView.model_validate(cached))
+            else:
+                try:
+                    out.append(session_view(session_id))
+                except FileNotFoundError:
+                    store.index.delete_session(session_id)
+        return out
 
     @app.post("/api/sessions")
     def create_session(body: SessionCreate):

@@ -451,6 +451,8 @@ class EventStore:
         event = self.get(event_id)
         if event.session_id:
             self._sync_session_index(event.session_id)
+        elif event.note_id:
+            self.index.invalidate_note_summary(event.note_id)
         elif event.kind == "note":
             self.index.upsert_event(event, body=text)
         self.broadcaster.publish("event", event_id)
@@ -462,6 +464,8 @@ class EventStore:
         event = self.get(event_id)
         if event.session_id:
             self._sync_session_index(event.session_id)
+        elif event.note_id:
+            self.index.invalidate_note_summary(event.note_id)
         elif event.kind == "note":
             self.index.upsert_event(event, body=text)
         self.broadcaster.publish("event", event_id)

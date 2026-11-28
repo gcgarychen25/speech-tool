@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     privacy_scope TEXT NOT NULL DEFAULT 'shared',
     capture_mode TEXT NOT NULL DEFAULT 'lecture',
     source_device TEXT NOT NULL DEFAULT 'mac',
+    summary_json TEXT,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at DESC);
@@ -74,7 +75,8 @@ CREATE TABLE IF NOT EXISTS notes (
     final_revision INTEGER NOT NULL DEFAULT 0,
     privacy_scope TEXT NOT NULL DEFAULT 'shared',
     capture_mode TEXT NOT NULL DEFAULT 'note',
-    source_device TEXT NOT NULL DEFAULT 'mac'
+    source_device TEXT NOT NULL DEFAULT 'mac',
+    summary_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
 
@@ -199,6 +201,14 @@ class SearchIndex:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.executescript(_SCHEMA_SQL)
+            # Safe additive migration for existing index.sqlite files
+            for table in ("sessions", "notes"):
+                cols = {
+                    r["name"]
+                    for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if "summary_json" not in cols:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN summary_json TEXT")
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -278,6 +288,16 @@ class SearchIndex:
                     now,
                 ),
             )
+            if event.session_id:
+                self._conn.execute(
+                    "UPDATE sessions SET summary_json=NULL WHERE id=?",
+                    (event.session_id,),
+                )
+            if event.note_id:
+                self._conn.execute(
+                    "UPDATE notes SET summary_json=NULL WHERE id=?",
+                    (event.note_id,),
+                )
             if body is not None:
                 self._upsert_search_doc_locked(
                     doc_id=f"event:{event.id}",
@@ -299,9 +319,109 @@ class SearchIndex:
 
     def delete_event(self, event_id: str) -> None:
         with self._lock:
+            row = self._conn.execute(
+                "SELECT session_id, note_id FROM events WHERE id=?", (event_id,)
+            ).fetchone()
+            if row:
+                if row["session_id"]:
+                    self._conn.execute(
+                        "UPDATE sessions SET summary_json=NULL WHERE id=?",
+                        (row["session_id"],),
+                    )
+                if row["note_id"]:
+                    self._conn.execute(
+                        "UPDATE notes SET summary_json=NULL WHERE id=?",
+                        (row["note_id"],),
+                    )
             self._conn.execute("DELETE FROM events WHERE id=?", (event_id,))
             self._delete_search_doc_locked(f"event:{event_id}")
             self._conn.commit()
+
+    def invalidate_session_summary(self, session_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET summary_json=NULL WHERE id=?", (session_id,)
+            )
+            self._conn.commit()
+
+    def invalidate_note_summary(self, note_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE notes SET summary_json=NULL WHERE id=?", (note_id,)
+            )
+            self._conn.commit()
+
+    def get_session_summary(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT summary_json FROM sessions WHERE id=?", (session_id,)
+            ).fetchone()
+            if not row or not row["summary_json"]:
+                return None
+            try:
+                return json.loads(row["summary_json"])
+            except json.JSONDecodeError:
+                return None
+
+    def set_session_summary(self, session_id: str, summary: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sessions SET summary_json=? WHERE id=?",
+                (json.dumps(summary, ensure_ascii=False), session_id),
+            )
+            self._conn.commit()
+
+    def list_session_summary_rows(self) -> list[tuple[str, dict[str, Any] | None]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, summary_json FROM sessions ORDER BY created_at DESC"
+            ).fetchall()
+        out: list[tuple[str, dict[str, Any] | None]] = []
+        for row in rows:
+            parsed = None
+            if row["summary_json"]:
+                try:
+                    parsed = json.loads(row["summary_json"])
+                except json.JSONDecodeError:
+                    parsed = None
+            out.append((str(row["id"]), parsed))
+        return out
+
+    def get_note_summary(self, note_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT summary_json FROM notes WHERE id=?", (note_id,)
+            ).fetchone()
+            if not row or not row["summary_json"]:
+                return None
+            try:
+                return json.loads(row["summary_json"])
+            except json.JSONDecodeError:
+                return None
+
+    def set_note_summary(self, note_id: str, summary: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE notes SET summary_json=? WHERE id=?",
+                (json.dumps(summary, ensure_ascii=False), note_id),
+            )
+            self._conn.commit()
+
+    def list_note_summary_rows(self) -> list[tuple[str, dict[str, Any] | None]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, summary_json FROM notes ORDER BY updated_at DESC"
+            ).fetchall()
+        out: list[tuple[str, dict[str, Any] | None]] = []
+        for row in rows:
+            parsed = None
+            if row["summary_json"]:
+                try:
+                    parsed = json.loads(row["summary_json"])
+                except json.JSONDecodeError:
+                    parsed = None
+            out.append((str(row["id"]), parsed))
+        return out
 
     def find_event_id_by_capture_id(self, capture_id: str) -> str | None:
         with self._lock:
@@ -342,6 +462,7 @@ class SearchIndex:
                     privacy_scope=excluded.privacy_scope,
                     capture_mode=excluded.capture_mode,
                     source_device=excluded.source_device,
+                    summary_json=NULL,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -408,7 +529,8 @@ class SearchIndex:
                     final_revision=excluded.final_revision,
                     privacy_scope=excluded.privacy_scope,
                     capture_mode=excluded.capture_mode,
-                    source_device=excluded.source_device
+                    source_device=excluded.source_device,
+                    summary_json=NULL
                 """,
                 (
                     note.id,
@@ -657,7 +779,79 @@ class SearchIndex:
         return results
 
     def rebuild_from_store(self, store) -> dict[str, int]:
-        """Deterministically rebuild all Speech Tool tables from immutable disk files."""
+        """Deterministically rebuild all Speech Tool tables in a single fast pass."""
+        now = _now_iso()
+        events_by_id: dict[str, tuple[SpeechEvent, str, str]] = {}
+        for child in store.events_path.iterdir():
+            meta = child / "event.json"
+            if not meta.is_file():
+                continue
+            try:
+                event = SpeechEvent.model_validate(
+                    json.loads(meta.read_text(encoding="utf-8"))
+                )
+            except Exception:
+                continue
+            raw_p = child / "transcript.raw.txt"
+            pol_p = child / "transcript.polished.txt"
+            raw = raw_p.read_text(encoding="utf-8") if raw_p.is_file() else ""
+            pol = (
+                pol_p.read_text(encoding="utf-8")
+                if pol_p.is_file() and event.transcript_revision == event.polished_revision
+                else ""
+            )
+            events_by_id[event.id] = (event, raw, pol)
+
+        sessions_list: list[tuple[LectureSession, str]] = []
+        for child in store.sessions_path.iterdir():
+            meta = child / "session.json"
+            if not meta.is_file():
+                continue
+            try:
+                session = LectureSession.model_validate(
+                    json.loads(meta.read_text(encoding="utf-8"))
+                )
+            except Exception:
+                continue
+            chunk_rows = []
+            for cid in dict.fromkeys(session.chunk_ids):
+                found = events_by_id.get(cid)
+                if found:
+                    chunk_rows.append(found)
+            chunk_rows.sort(
+                key=lambda item: (
+                    item[0].chunk_index if item[0].chunk_index is not None else 10**9,
+                    item[0].created_at,
+                    item[0].id,
+                )
+            )
+            parts = []
+            for _ev, raw, pol in chunk_rows:
+                chosen = pol.strip() or raw.strip()
+                if chosen:
+                    parts.append(chosen)
+            notes_p = child / "listener_notes.txt"
+            if notes_p.is_file():
+                notes_txt = notes_p.read_text(encoding="utf-8").strip()
+                if notes_txt:
+                    parts.append(notes_txt)
+            sessions_list.append((session, "\n\n".join(parts)))
+
+        notes_list: list[tuple[NoteDocument, str]] = []
+        for child in store.notes_path.iterdir():
+            meta = child / "note.json"
+            if not meta.is_file():
+                continue
+            try:
+                note = NoteDocument.model_validate(
+                    json.loads(meta.read_text(encoding="utf-8"))
+                )
+            except Exception:
+                continue
+            final_p = child / "note.final.edited.txt"
+            body = final_p.read_text(encoding="utf-8") if final_p.is_file() else ""
+            notes_list.append((note, body))
+
         with self._lock:
             self._conn.execute("DELETE FROM events")
             self._conn.execute("DELETE FROM sessions")
@@ -669,41 +863,133 @@ class SearchIndex:
             self._conn.execute(
                 "DELETE FROM search_docs WHERE source_kind IN ('event','session','note')"
             )
+
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO events (
+                    id, capture_id, created_at, duration_seconds, kind,
+                    note_id, turn_index, session_id, chunk_index,
+                    asr_status, polish_status, state, lm_version,
+                    privacy_scope, capture_mode, source_device, active_app, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        ev.id,
+                        ev.capture_id,
+                        ev.created_at,
+                        float(ev.duration_seconds or 0.0),
+                        ev.kind,
+                        ev.note_id,
+                        ev.turn_index,
+                        ev.session_id,
+                        ev.chunk_index,
+                        ev.asr_status,
+                        ev.polish_status,
+                        ev.state.value,
+                        ev.lm_version,
+                        ev.privacy_scope,
+                        ev.capture_mode,
+                        ev.source_device,
+                        ev.active_app,
+                        now,
+                    )
+                    for ev, _raw, _pol in events_by_id.values()
+                ],
+            )
+            for ev, raw, pol in events_by_id.values():
+                if ev.kind == "note":
+                    body = pol.strip() or raw.strip()
+                    if body:
+                        self._upsert_search_doc_locked(
+                            doc_id=f"event:{ev.id}",
+                            source_kind="event",
+                            source_id=ev.id,
+                            title=f"{ev.kind} {ev.created_at[:16]}",
+                            tags=ev.kind,
+                            privacy_scope=ev.privacy_scope,
+                            created_at=ev.created_at,
+                            snippet_ref=f"event:{ev.id}",
+                            body=body,
+                        )
+
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO sessions (
+                    id, created_at, ended_at, course, title, status,
+                    revision, expected_chunk_count, privacy_scope,
+                    capture_mode, source_device, summary_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                [
+                    (
+                        s.id,
+                        s.created_at,
+                        s.ended_at,
+                        s.course,
+                        s.title,
+                        s.status,
+                        int(s.revision),
+                        int(s.expected_chunk_count),
+                        s.privacy_scope,
+                        s.capture_mode,
+                        s.source_device,
+                        now,
+                    )
+                    for s, _body in sessions_list
+                ],
+            )
+            for s, body in sessions_list:
+                self._upsert_search_doc_locked(
+                    doc_id=f"session:{s.id}",
+                    source_kind="session",
+                    source_id=s.id,
+                    title=s.title or s.course or s.created_at[:16],
+                    tags=s.course or s.capture_mode,
+                    privacy_scope=s.privacy_scope,
+                    created_at=s.created_at,
+                    snippet_ref=f"session:{s.id}",
+                    body=body,
+                )
+
+            self._conn.executemany(
+                """
+                INSERT OR REPLACE INTO notes (
+                    id, created_at, updated_at, title, final_revision,
+                    privacy_scope, capture_mode, source_device, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                [
+                    (
+                        n.id,
+                        n.created_at,
+                        n.updated_at,
+                        n.title,
+                        int(n.final_revision),
+                        n.privacy_scope,
+                        n.capture_mode,
+                        n.source_device,
+                    )
+                    for n, _body in notes_list
+                ],
+            )
+            for n, body in notes_list:
+                self._upsert_search_doc_locked(
+                    doc_id=f"note:{n.id}",
+                    source_kind="note",
+                    source_id=n.id,
+                    title=n.title or n.created_at[:16],
+                    tags=n.capture_mode,
+                    privacy_scope=n.privacy_scope,
+                    created_at=n.updated_at,
+                    snippet_ref=f"note:{n.id}",
+                    body=body,
+                )
+
             self._conn.commit()
 
-        events_count = 0
-        for event in store.list_events():
-            raw = store.read_raw_transcript(event.id) or ""
-            polished = store.read_polished_transcript(event.id) or ""
-            body = polished.strip() or raw.strip()
-            self.upsert_event(event, body=body if event.kind == "note" else None)
-            events_count += 1
-
-        sessions_count = 0
-        for session in store.list_sessions():
-            parts = [
-                store.session_polished_text(session.id),
-                store.read_listener_notes(session.id),
-            ]
-            body = "\n\n".join(p.strip() for p in parts if p and p.strip())
-            self.upsert_session(session, body=body)
-            sessions_count += 1
-
-        notes_count = 0
-        for child in store.notes_path.iterdir():
-            meta = child / "note.json"
-            if not meta.exists():
-                continue
-            note = NoteDocument.model_validate(
-                json.loads(meta.read_text(encoding="utf-8"))
-            )
-            final_path = child / "note.final.edited.txt"
-            body = final_path.read_text(encoding="utf-8") if final_path.exists() else ""
-            self.upsert_note(note, body=body)
-            notes_count += 1
-
         return {
-            "events": events_count,
-            "sessions": sessions_count,
-            "notes": notes_count,
+            "events": len(events_by_id),
+            "sessions": len(sessions_list),
+            "notes": len(notes_list),
         }

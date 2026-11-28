@@ -122,9 +122,11 @@ class OpenCodeGoClient:
                 self._client = None
 
     def model_for_tier(self, tier: str) -> str:
-        if tier == "deep":
-            return self.deep_model
-        return self.fast_model
+        chosen = self.deep_model if tier == "deep" else self.fast_model
+        # Strip opencode CLI provider prefix (e.g. "opencode-go/deepseek-v4.1-flash")
+        if chosen.startswith("opencode-go/"):
+            return chosen.split("/", 1)[1]
+        return chosen
 
     def list_models(self, timeout: float = 10.0) -> list[str]:
         api_key = self._get_api_key()

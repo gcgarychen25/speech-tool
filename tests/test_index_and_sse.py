@@ -98,3 +98,35 @@ def test_sse_stream_and_context_search_api(tmp_path):
     assert patched.json()["privacy_scope"] == "private"
     after = client.get("/api/context/search", params={"q": "Raft protocol"}).json()["results"]
     assert all(h["source_id"] != note["id"] for h in after)
+
+
+def test_session_and_note_list_summary_cache_populates_and_invalidates(tmp_path):
+    store = EventStore(tmp_path)
+    pipe = Pipeline(store, asr=FakeAsr(), polisher=PassthroughPolisher(), auto_start=False)
+    client = TestClient(create_app(store, pipe))
+
+    session = store.create_session(course="ML", title="Cache check")
+    assert store.index.get_session_summary(session.id) is None
+
+    first_list = client.get("/api/sessions").json()
+    assert len(first_list) == 1
+    assert first_list[0]["chunk_count"] == 0
+    # List call populated SQLite summary cache
+    assert store.index.get_session_summary(session.id) is not None
+
+    # Adding a chunk and transcript invalidates cached summary automatically
+    ev = store.create_from_audio(
+        b"audio", "a.wav", 4.0, kind="lecture_chunk", session_id=session.id, chunk_index=0
+    )
+    store.attach_chunk(session.id, ev.id)
+    store.write_raw_transcript(ev.id, "Fresh lecture chunk content")
+    store.update_event(
+        ev.id,
+        lambda e: (setattr(e, "asr_status", "completed"), setattr(e, "transcript_revision", 1)),
+    )
+    assert store.index.get_session_summary(session.id) is None
+
+    second_list = client.get("/api/sessions").json()
+    assert second_list[0]["chunk_count"] == 1
+    assert second_list[0]["transcribed_chunks"] == 1
+    assert store.index.get_session_summary(session.id) is not None
