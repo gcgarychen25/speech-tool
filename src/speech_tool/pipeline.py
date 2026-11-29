@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
-from speech_tool.asr import AsrBackend, MlxWhisperAsr, default_asr
+from speech_tool.asr import AsrBackend, MlxQwen3Asr, MlxWhisperAsr, default_asr
 from speech_tool.config import (
     LECTURE_CHUNK_SECONDS,
     LECTURE_POLISH_TIMEOUT_SECONDS,
@@ -78,8 +78,19 @@ class Pipeline:
         self._polish_fail_streak = 0
         self._polish_cooldown_until = 0.0
         self._polish_provider_detail: str | None = None
+        self._asr_warmup_state = "ready" if not callable(getattr(self.asr, "warmup", None)) else "pending"
+        self._asr_warmup_error: str | None = None
         if auto_start:
             self.recover_and_resume()
+
+    def asr_status(self) -> dict:
+        return {
+            "backend": type(self.asr).__name__,
+            "model": getattr(self.asr, "model", None),
+            "warm": bool(getattr(self.asr, "_warm", False) or self._asr_warmup_state == "ready"),
+            "warmup_state": self._asr_warmup_state,
+            "warmup_error": self._asr_warmup_error,
+        }
 
     def polish_provider_status(self) -> dict:
         remaining = max(0.0, self._polish_cooldown_until - time.monotonic())
@@ -257,12 +268,16 @@ class Pipeline:
     def warmup_asr(self) -> None:
         warmup = getattr(self.asr, "warmup", None)
         if not callable(warmup):
+            self._asr_warmup_state = "ready"
+            self._asr_warmup_error = None
             return
         started = time.monotonic()
         model = getattr(self.asr, "model", None)
         try:
             warmup()
-        except Exception:
+        except Exception as exc:
+            self._asr_warmup_state = "failed"
+            self._asr_warmup_error = f"{type(exc).__name__}: {str(exc)[:180]}"
             log_event(
                 log,
                 logging.ERROR,
@@ -274,6 +289,8 @@ class Pipeline:
                 exc_info=True,
             )
             raise
+        self._asr_warmup_state = "ready"
+        self._asr_warmup_error = None
         log_event(
             log,
             logging.INFO,
@@ -443,7 +460,11 @@ class Pipeline:
         started = time.monotonic()
         try:
             audio = self.store.audio_path(event)
-            course_args = {"course": self.store.get_session(event.session_id).course} if event.session_id and isinstance(self.asr, MlxWhisperAsr) else {}
+            course_args = (
+                {"course": self.store.get_session(event.session_id).course}
+                if event.session_id and isinstance(self.asr, (MlxQwen3Asr, MlxWhisperAsr))
+                else {}
+            )
             result = self.asr.transcribe(audio, kind=event.kind, **course_args)
             with self._commit_lock:
                 self.store.write_raw_transcript(event_id, result.text)

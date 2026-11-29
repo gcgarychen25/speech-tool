@@ -10,9 +10,9 @@ LECTURE_CHUNK_SECONDS = 300
 LECTURE_MAX_SECONDS = int(os.environ.get("SPEECH_TOOL_LECTURE_MAX", "7200"))
 MAX_DURATION_SECONDS = NOTE_MAX_SECONDS
 DEFAULT_PORT = 8787
-DEFAULT_ASR_MODEL = os.environ.get(
-    "SPEECH_TOOL_ASR_MODEL", "mlx-community/whisper-small-mlx"
-)
+DEFAULT_ASR_MODEL = os.environ.get("SPEECH_TOOL_ASR_MODEL", "Qwen/Qwen3-ASR-0.6B")
+DEFAULT_ASR_DTYPE = os.environ.get("SPEECH_TOOL_ASR_DTYPE", "fp16")
+DEFAULT_WHISPER_ASR_MODEL = "mlx-community/whisper-small-mlx"
 DEFAULT_POLISHER = os.environ.get("SPEECH_TOOL_POLISHER", "opencode")
 OPENCODE_BIN = os.environ.get("SPEECH_TOOL_OPENCODE_BIN", "opencode")
 OPENCODE_MODEL = os.environ.get(

@@ -50,6 +50,7 @@ NOTE_PROMPT = (
     "Mandarin in Simplified Chinese mixed with English. "
     "Terms: Whisper, ASR, CUDA, KV cache, DeepSeek."
 )
+NOTE_CONTEXT_TERMS = "Whisper ASR CUDA KV cache DeepSeek"
 
 
 def course_key(course: str) -> str:
@@ -67,9 +68,7 @@ def course_entries(course: str | None):
     return [entry for entry in load_lexicon() if key and course_key(entry.get("course", "")) == key]
 
 
-def whisper_initial_prompt(kind: str | None = None, course: str | None = None) -> str:
-    if kind != "lecture_chunk":
-        return NOTE_PROMPT
+def _intended_terms(course: str | None = None, limit: int = 36) -> list[str]:
     intended: list[str] = []
     seen: set[str] = set()
     for entry in course_entries(course):
@@ -78,8 +77,15 @@ def whisper_initial_prompt(kind: str | None = None, course: str | None = None) -
             continue
         seen.add(term.lower())
         intended.append(term)
-        if len(intended) >= 36:
+        if len(intended) >= limit:
             break
+    return intended
+
+
+def whisper_initial_prompt(kind: str | None = None, course: str | None = None) -> str:
+    if kind != "lecture_chunk":
+        return NOTE_PROMPT
+    intended = _intended_terms(course)
     if not intended:
         return "Lecture in English and Simplified Chinese."
     return (
@@ -87,6 +93,13 @@ def whisper_initial_prompt(kind: str | None = None, course: str | None = None) -
         + ", ".join(intended)
         + "."
     )
+
+
+def qwen_asr_context(kind: str | None = None, course: str | None = None) -> str:
+    """Compact domain vocabulary for mlx-qwen3-asr `context` (system prompt)."""
+    if kind != "lecture_chunk":
+        return NOTE_CONTEXT_TERMS
+    return " ".join(_intended_terms(course))
 
 
 def polish_lexicon_block(course: str | None = None) -> str:

@@ -630,6 +630,7 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             "app": "speech-tool",
             "protocol": 2,
             "audio_archive_protocol": 1,
+            "asr": pipe.asr_status(),
             "polish": polish,
             "calendar_helper": helper_present(),
             "index": store.index.stats(),
