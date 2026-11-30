@@ -36,9 +36,11 @@ const retryInspectorPolish = el("retryInspectorPolish");
 const retryLecturePolish = el("retryLecturePolish");
 
 const state = {
-  mode: localStorage.getItem("speech-mode") || "note",
-  selectedKind: "note",
+  mode: localStorage.getItem("speech-mode") || "lecture",
+  selectedKind: "session",
   selectedId: null,
+  anchorChunkId: null,
+  anchorChunkLabel: "",
   bootNewLecture: false,
   note: null,
   session: null,
@@ -735,6 +737,7 @@ function applyMode() {
   copyNoteBtn.disabled = noteMode ? !noteFinal.value : !lectureDraft.value;
   clearNoteBtn.disabled = !noteFinal.value;
   localStorage.setItem("speech-mode", state.mode);
+  window.dispatchEvent(new CustomEvent("speech:mode", { detail: { mode: state.mode } }));
 }
 function syncNoteActions() {
   const hasText = Boolean(noteFinal.value);
@@ -1110,11 +1113,18 @@ function renderHistory() {
     historyEl.innerHTML = state.mode === "note"
       ? '<p class="empty">No notes yet.</p>'
       : '<p class="empty">No lectures yet.</p>';
+    window.dispatchEvent(new CustomEvent("speech:history", {
+      detail: { mode: state.mode, items: visible, selectedKind: state.selectedKind, selectedId: state.selectedId },
+    }));
     return;
   }
   for (const item of visible) {
     const button = document.createElement("button");
     button.className = "hist";
+    button.dataset.id = item.id || "";
+    button.dataset.kind = item.kind || "";
+    button.dataset.course = item.course || "";
+    button.dataset.ts = item.updated_at || item.created_at || "";
     button.classList.toggle(
       "active",
       state.selectedKind === item.kind && state.selectedId === item.id,
@@ -1144,6 +1154,9 @@ function renderHistory() {
     button.onclick = () => selectItem(item.kind, item.id);
     historyEl.appendChild(button);
   }
+  window.dispatchEvent(new CustomEvent("speech:history", {
+    detail: { mode: state.mode, items: visible, selectedKind: state.selectedKind, selectedId: state.selectedId },
+  }));
 }
 async function selectItem(kind, id) {
   if (state.recording) {
@@ -1392,13 +1405,16 @@ async function renderSession(detail, seed = false) {
   const workspaceTop = lectureWorkspace.scrollTop;
   state.session = detail;
   if (seed) {
+    state.anchorChunkId = null;
+    state.anchorChunkLabel = "";
+    window.dispatchEvent(new CustomEvent("speech:anchor", { detail: { chunkId: null, label: "" } }));
     courseEl.value = detail.course || "";
     listenerNotes.value = detail.listener_notes || "";
     lectureDraft.value = detail.display_text ?? detail.raw_transcript ?? "";
     seedQuestionDraft(detail);
     stopQuestionWaiting();
     showQuestionSuggestion(detail.latest_question_suggestion);
-    questionStatus("Uses your question first, or the selected note. Only transcribed audio is available.");
+    questionStatus("Type a rough thought and press ⌘Enter, or click ? on any transcript block.");
     copyQuestionBtn.disabled = !questionOut.value;
     state.notesApplied = listenerNotes.value;
     state.lectureApplied = lectureDraft.value;
@@ -1438,6 +1454,7 @@ async function renderSession(detail, seed = false) {
   await mergeSessionChunks(detail);
   copyNoteBtn.disabled = !lectureDraft.value;
   lectureWorkspace.scrollTop = workspaceTop;
+  window.dispatchEvent(new CustomEvent("speech:session", { detail: { session: detail, seed } }));
 }
 
 async function sync() {
@@ -1509,6 +1526,15 @@ function recordingUI(on) {
   newBtn.disabled = on;
   noteModeBtn.disabled = on;
   lectureModeBtn.disabled = on;
+  window.dispatchEvent(new CustomEvent("speech:recording", {
+    detail: {
+      recording: on,
+      mode: state.recordingMode || state.mode,
+      chunkStartedAt: state.chunkStartedAt,
+      chunkIndex: state.chunkIndex,
+      rotating: state.rotating,
+    },
+  }));
 }
 function armRecorder() {
   state.blobs = [];
@@ -2258,6 +2284,15 @@ function continueLectureCapture() {
   state.rotating = false;
   state.chunkIndex += 1;
   armRecorder();
+  window.dispatchEvent(new CustomEvent("speech:recording", {
+    detail: {
+      recording: state.recording,
+      mode: state.recordingMode || state.mode,
+      chunkStartedAt: state.chunkStartedAt,
+      chunkIndex: state.chunkIndex,
+      rotating: false,
+    },
+  }));
   return `Recording lecture · part ${state.chunkIndex + 1}`;
 }
 async function saveLectureChunk(blob, captureId) {
@@ -2692,9 +2727,12 @@ function questionStatus(message, kind = "idle") {
   el("questionStatus").dataset.state = kind;
 }
 function showQuestionSuggestion(result) {
-  el("suggestionLabel").textContent = result?.mode === "explore" ? "Exploration / clarification — review before asking" : "Suggested wording";
+  el("suggestionLabel").textContent = result?.mode === "explore" ? "Exploration / clarification — review before asking" : "Ready to ask out loud";
   el("suggestedQuestion").textContent = result?.question || "";
   el("questionSuggestion").hidden = !result?.question;
+  window.dispatchEvent(new CustomEvent("speech:question-suggestion", {
+    detail: { sessionId: state.selectedId, result: result || null },
+  }));
 }
 function stopQuestionWaiting() {
   if (!questionRequest) return;
@@ -2760,6 +2798,9 @@ async function draftClassQuestion(noteThought = "") {
   const lectureExcerpt = lectureDraft.value.slice(lectureDraft.selectionStart, lectureDraft.selectionEnd);
   const oldQuestion = questionOut.value;
   const refinement = questionRefine.value;
+  const currentSuggestion = el("questionSuggestion")?.hidden ? "" : (el("suggestedQuestion")?.textContent || "").trim();
+  const anchorId = state.anchorChunkId || null;
+  const useContext = el("questionContext").checked || Boolean(anchorId);
   draftQuestionBtn.disabled = true;
   draftQuestionBtn.textContent = "Drafting…";
   draftQuestionBtn.setAttribute("aria-busy", "true");
@@ -2775,28 +2816,31 @@ async function draftClassQuestion(noteThought = "") {
   request.ticker = setInterval(updateProgress, 1000);
   request.timeout = setTimeout(() => { request.timedOut = true; request.controller.abort(); }, 30000);
   try {
+    const payload = {
+      confusion,
+      lecture_excerpt: (el("questionContext").checked && !anchorId) ? lectureExcerpt : "",
+      refine: refinement,
+      prior_question: noteThought ? "" : ((refinement.trim() && currentSuggestion) ? currentSuggestion : oldQuestion),
+      preserve_draft: true,
+      mode: el("questionMode").value,
+      use_context: useContext,
+    };
+    if (anchorId) payload.anchor_chunk_id = anchorId;
     const result = await api(`/api/sessions/${id}/questions`, {
       signal: request.controller.signal,
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        confusion,
-        lecture_excerpt: el("questionContext").checked ? lectureExcerpt : "",
-        refine: refinement,
-        prior_question: noteThought ? "" : oldQuestion,
-        preserve_draft: true,
-        mode: el("questionMode").value,
-        use_context: el("questionContext").checked,
-      }),
+      body: JSON.stringify(payload),
     });
     if (questionRequest !== request || state.selectedId !== id || state.selectedKind !== "session") return;
     if (!result.question?.trim()) throw new Error("AI returned an empty suggestion. Please retry.");
     showQuestionSuggestion(result);
+    if (refinement.trim() && questionRefine.value === refinement) questionRefine.value = "";
     const changed = questionOut.value !== oldQuestion;
     questionStatus(result.model === "passthrough" ? "Basic wording only: AI refinement is disabled." :
       changed ? "Suggestion ready for your earlier draft. Your newer wording is unchanged." :
       result.question.trim() === confusion ? "AI kept your wording unchanged. Add a specific refinement instruction to try again." :
-      `Ready · ${result.context_source || "transcribed lecture context"}. Review below, then use or copy it.`);
+      `Ready · ${result.context_source || "transcribed lecture context"}. Review below, then refine or copy.`);
   } catch (error) {
     if (questionRequest !== request || state.selectedId !== id) return;
     questionStatus(request.timedOut ? "No response after 30 seconds. Your question is safe. Retry when ready; the server may still finish." : `${safeClientDetail(error)}. Your question is unchanged. Retry when ready.`, "error");
@@ -2918,6 +2962,8 @@ newBtn.addEventListener("click", async () => {
     if (blockWhileEditorUnsaved("A new lecture was not started.")) return;
     state.selectedId = null;
     state.session = null;
+    state.anchorChunkId = null;
+    state.anchorChunkLabel = "";
     listenerNotes.value = "";
     lectureDraft.value = "";
     lecturePolished.value = "";
@@ -2926,6 +2972,8 @@ newBtn.addEventListener("click", async () => {
     setStatus("");
     renderHistory();
     showQuestionRetention();
+    window.dispatchEvent(new CustomEvent("speech:anchor", { detail: { chunkId: null, label: "" } }));
+    window.dispatchEvent(new CustomEvent("speech:session", { detail: { session: null, seed: true } }));
   }
 });
 noteModeBtn.onclick = () => switchMode("note");
@@ -2933,7 +2981,9 @@ lectureModeBtn.onclick = () => switchMode("lecture");
 recordBtn.onclick = () => state.recording ? stopRecording() : startRecording();
 discardBtn.onclick = discardRecording;
 document.addEventListener("keydown", (event) => {
-  if (event.code !== "Space" || ["TEXTAREA", "INPUT"].includes(event.target.tagName)) return;
+  const tag = event.target?.tagName || "";
+  const modal = el("spotlightModal");
+  if (event.code !== "Space" || ["TEXTAREA", "INPUT", "SELECT"].includes(tag) || event.target?.isContentEditable || (modal && !modal.hidden)) return;
   event.preventDefault();
   state.recording ? stopRecording() : startRecording();
 });
@@ -3479,3 +3529,56 @@ async function automaticRecovery() {
 window.addEventListener('online', () => automaticRecovery().catch(() => {}));
 setTimeout(() => automaticRecovery().catch(() => {}), 1500);
 setInterval(() => automaticRecovery().catch(() => {}), 15000);
+
+window.SpeechStudio = {
+  getState: () => ({
+    mode: state.mode,
+    recording: state.recording,
+    recordingMode: state.recordingMode,
+    rotating: state.rotating,
+    captureReadyState: state.captureReadyState,
+    chunkStartedAt: state.chunkStartedAt,
+    chunkIndex: state.chunkIndex,
+    selectedKind: state.selectedKind,
+    selectedId: state.selectedId,
+    session: state.session,
+    anchorChunkId: state.anchorChunkId,
+    anchorChunkLabel: state.anchorChunkLabel,
+  }),
+  selectItem: (kind, id) => selectItem(kind, id),
+  sync: () => sync(),
+  catchUpNow: () => {
+    if (!state.recording || state.recordingMode !== "lecture") return { ok: false, reason: "not_recording" };
+    if (state.rotating) return { ok: false, reason: "rotating" };
+    if (state.captureReadyState === "pending") return { ok: false, reason: "starting" };
+    const chunkAge = (Date.now() - state.chunkStartedAt) / 1000;
+    if (chunkAge < 3) return { ok: false, reason: "too_short", seconds: chunkAge };
+    state.rotating = true;
+    stopRecorderSoon(state.recorder);
+    window.dispatchEvent(new CustomEvent("speech:recording", {
+      detail: {
+        recording: state.recording,
+        mode: state.recordingMode || state.mode,
+        chunkStartedAt: state.chunkStartedAt,
+        chunkIndex: state.chunkIndex,
+        rotating: true,
+      },
+    }));
+    return { ok: true };
+  },
+  setAnchorChunk: (chunkId, label) => {
+    state.anchorChunkId = chunkId || null;
+    state.anchorChunkLabel = label || "";
+    window.dispatchEvent(new CustomEvent("speech:anchor", {
+      detail: { chunkId: state.anchorChunkId, label: state.anchorChunkLabel },
+    }));
+  },
+  clearAnchorChunk: () => {
+    state.anchorChunkId = null;
+    state.anchorChunkLabel = "";
+    window.dispatchEvent(new CustomEvent("speech:anchor", {
+      detail: { chunkId: null, label: "" },
+    }));
+  },
+  draftQuestion: () => draftClassQuestion(),
+};
