@@ -399,6 +399,37 @@
       liveFeedList.appendChild(card);
     });
 
+    const silentOrNoise = (session?.empty_transcript_chunks || 0) >= 1 || (session?.noise_transcript_chunks || 0) >= 2;
+    const noSpeechYet = latestSpeechIndex === -1 && silentOrNoise;
+    if (noSpeechYet && audioSource && audioSource.value === "microphone") {
+      const tip = document.createElement("div");
+      tip.className = "meeting-source-tip";
+      tip.id = "meetingSourceTip";
+      const heading = document.createElement("strong");
+      heading.textContent = "Not hearing speech? Recording Google Meet or Zoom?";
+      const body = document.createElement("span");
+      body.textContent = uiState.recording
+        ? "Mic-only mode cannot hear remote speakers through headphones. Stop recording, switch to “Google Meet / Tab + Mic” in the bottom-left bar, and share the meeting tab with “Share tab audio” enabled."
+        : "Mic-only mode cannot hear remote speakers through headphones. Switch to “Google Meet / Tab + Mic”, click Record, and choose the Google Meet tab with “Share tab audio” enabled.";
+      tip.appendChild(heading);
+      tip.appendChild(body);
+      if (!uiState.recording) {
+        const actions = document.createElement("div");
+        actions.className = "meeting-source-tip-actions";
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.textContent = "Switch to Google Meet / Tab + Mic";
+        switchBtn.addEventListener("click", () => {
+          audioSource.value = "meeting";
+          audioSource.dispatchEvent(new Event("change"));
+          if (recordBtn) recordBtn.focus();
+        });
+        actions.appendChild(switchBtn);
+        tip.appendChild(actions);
+      }
+      liveFeedList.prepend(tip);
+    }
+
     const sameSession = session?.id && session.id === prevSessionId;
     const grew = sameSession && chunks.length > prevCount;
     uiState.lastChunkCount = chunks.length;

@@ -621,3 +621,32 @@ def test_note_ui_is_continuous_editor_with_collapsed_rounds():
     assert "/api/sessions/${state.selectedId}/transcript-path" in javascript
     assert "overflow: hidden" in html
     assert "position: sticky" in html
+
+
+def test_google_meet_capture_safeguards():
+    capture = (ROOT / "web" / "capture.js").read_text(encoding="utf-8")
+    html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    ui = (ROOT / "web" / "ui.js").read_text(encoding="utf-8")
+
+    # AudioContext must be created synchronously before awaiting getDisplayMedia so Chrome
+    # focusing the shared Google Meet tab does not suspend AudioContext initialization.
+    assert capture.index("new AudioContext()") < capture.index("await navigator.mediaDevices.getDisplayMedia")
+    assert 'addEventListener("statechange"' in capture
+    # Microphone-only mode must disable echoCancellation/noiseSuppression so Chrome AEC
+    # does not subtract Google Meet speaker audio from the microphone.
+    assert "echoCancellation: false" in capture
+    assert "noiseSuppression: false" in capture
+    # Meeting mode keeps mic echoCancellation on, requests unprocessed tab audio,
+    # falls back on OverconstrainedError, and attaches a muted Audio sink for Chromium WebAudio.
+    assert "echoCancellation: true" in capture
+    assert "suppressLocalAudioPlayback: false" in capture
+    assert "OverconstrainedError" in capture
+    assert "sink.muted = true" in capture
+    assert "sink.srcObject = meetingStream" in capture
+    assert "createDynamicsCompressor" in capture
+    assert "CaptureController" in capture
+    # UI exposes Google Meet capture clearly and surfaces an inline tip on silent mic-only sessions.
+    assert "Google Meet / Tab + Mic" in html
+    assert "capture.js?v=3" in html
+    assert "ui.js?v=3" in html
+    assert "meetingSourceTip" in ui
