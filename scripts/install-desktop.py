@@ -126,10 +126,39 @@ def main():
     write_release_metadata(release, ROOT)
     # Maintain a stable symlink so MCP configs survive release upgrades untouched.
     current_link = runtime / "current"
+    previous_release = None
+    try:
+        if current_link.is_symlink() or current_link.exists():
+            previous_release = current_link.resolve().name
+    except OSError:
+        previous_release = None
     tmp_link = runtime / f".current.{os.getpid()}"
     tmp_link.unlink(missing_ok=True)
     tmp_link.symlink_to(release)
     os.replace(tmp_link, current_link)
+    try:
+        activity_log_dir = runtime / "logs"
+        activity_log_dir.mkdir(parents=True, exist_ok=True)
+        deploy_entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "release_id": release.name,
+            "git_commit": git_head(ROOT) or "unknown",
+            "source": "deploy",
+            "kind": "deploy",
+            "name": "release_installed",
+            "level": "info",
+            "session_id": None,
+            "event_id": None,
+            "meta": {
+                "previous_release_id": previous_release,
+                "replace_service": bool(args.replace_service),
+                "changed": previous_release != release.name,
+            },
+        }
+        with (activity_log_dir / "deployment_activity.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(deploy_entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
     if plist.exists():
         if previous != config:
             if not args.replace_service or previous.get("Label") != LABEL or "speech_tool" not in previous.get("ProgramArguments", []):

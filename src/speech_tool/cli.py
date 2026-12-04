@@ -29,6 +29,7 @@ _SUBCOMMANDS = {
     "import-chatgpt",
     "distill",
     "revert-context",
+    "telemetry",
 }
 
 
@@ -227,6 +228,42 @@ def _cmd_revert_context(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def _cmd_telemetry(args: argparse.Namespace) -> None:
+    if args.data_dir:
+        os.environ["SPEECH_TOOL_DATA_DIR"] = args.data_dir
+    from speech_tool.telemetry import DeploymentLog, format_summary_text
+
+    dlog = DeploymentLog(log_dir=data_dir() / "runtime" / "logs")
+    if args.recent and args.recent > 0:
+        entries = dlog.recent(
+            limit=args.recent,
+            kind=args.kind,
+            level=args.level,
+            source=args.source,
+            release_id=args.release,
+        )
+        if args.as_json:
+            print(json.dumps({"entries": entries}, indent=2, ensure_ascii=False))
+        else:
+            if not entries:
+                print("No matching deployment log entries.")
+                return
+            for item in entries:
+                meta = item.get("meta") or {}
+                meta_str = " ".join(f"{k}={v}" for k, v in meta.items() if v is not None)
+                print(
+                    f"{str(item.get('ts', ''))[:19]} [{item.get('level', 'info').upper()}] "
+                    f"{item.get('source')}.{item.get('kind')}:{item.get('name')} "
+                    f"rel={item.get('release_id')} {meta_str}".strip()
+                )
+        return
+    summary = dlog.summarize(days=args.days, release_id=args.release)
+    if args.as_json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print(format_summary_text(summary))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Speech Tool")
     sub = parser.add_subparsers(dest="command")
@@ -299,6 +336,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--data-dir", default=None)
     p_rev.add_argument("--hub-dir", default=None)
     p_rev.set_defaults(handler=_cmd_revert_context)
+
+    p_tel = sub.add_parser(
+        "telemetry",
+        help="Summarize active deployment actions, releases, and error hotspots for product iteration",
+    )
+    p_tel.add_argument("--data-dir", default=None)
+    p_tel.add_argument("--days", type=float, default=7.0, help="Lookback window in days (default: 7)")
+    p_tel.add_argument("--release", default=None, help="Filter to a specific release_id")
+    p_tel.add_argument("--recent", type=int, default=0, help="Show the latest N raw activity entries")
+    p_tel.add_argument("--kind", default=None, choices=["action", "error", "deploy", "metric"])
+    p_tel.add_argument("--level", default=None, choices=["info", "warning", "error"])
+    p_tel.add_argument("--source", default=None, choices=["client", "server", "pipeline", "deploy"])
+    p_tel.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON")
+    p_tel.set_defaults(handler=_cmd_telemetry)
 
     return parser
 

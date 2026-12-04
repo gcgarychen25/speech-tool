@@ -322,6 +322,30 @@ def log_startup(role: str = "server", log_dir: Path | None = None) -> None:
         role=role,
         version=info.get("version", "0.1.0"),
     )
+    try:
+        from speech_tool.telemetry import DeploymentLog
+
+        DeploymentLog(log_dir=directory, mirror_to_logger=False).record(
+            name="service_started",
+            kind="deploy",
+            source="deploy",
+            level="info",
+            release_id=info.get("release_id"),
+            git_commit=info.get("git_commit"),
+            meta={
+                "role": role,
+                "python": sys.version.split()[0],
+                "asr_backend": os.environ.get("SPEECH_TOOL_ASR_BACKEND", "mlx-qwen3"),
+                "asr_model": os.environ.get(
+                    "SPEECH_TOOL_ASR_MODEL", getattr(config, "DEFAULT_ASR_MODEL", None)
+                ),
+                "polisher": os.environ.get(
+                    "SPEECH_TOOL_POLISHER", getattr(config, "DEFAULT_POLISHER", None)
+                ),
+            },
+        )
+    except Exception:
+        pass
 
 
 __all__ = [

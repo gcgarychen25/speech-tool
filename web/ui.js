@@ -1009,4 +1009,251 @@
     syncRecordingVisuals();
     ensureLiveBarTicker();
   }
+
+  /* ==================== ACTIVE DEPLOYMENT ACTION & ERROR TELEMETRY ==================== */
+  const telemetryQueue = [];
+  let telemetryTimer = null;
+  let lastRecordingState = uiState.recording;
+  let lastRecordingStartedAt = 0;
+  let lastTipSessionId = null;
+
+  function activeSessionId() {
+    const s = window.SpeechStudio ? window.SpeechStudio.getState() : uiState;
+    return (s && s.selectedKind === "session" && s.selectedId) ? s.selectedId : null;
+  }
+
+  function flushTelemetry(useBeacon = false) {
+    if (telemetryTimer) {
+      clearTimeout(telemetryTimer);
+      telemetryTimer = null;
+    }
+    if (!telemetryQueue.length) return;
+    const batch = telemetryQueue.splice(0, 50);
+    const body = JSON.stringify({ events: batch });
+    try {
+      if (useBeacon && navigator.sendBeacon) {
+        navigator.sendBeacon("/api/telemetry", new Blob([body], { type: "application/json" }));
+        return;
+      }
+      fetch("/api/telemetry", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        keepalive: true,
+      }).catch(() => {});
+    } catch (_) {}
+  }
+
+  function track(name, meta = {}, kind = "action", level = "info") {
+    telemetryQueue.push({
+      name,
+      kind,
+      level,
+      session_id: activeSessionId(),
+      meta,
+    });
+    if (level === "error" || telemetryQueue.length >= 12) {
+      flushTelemetry(false);
+    } else if (!telemetryTimer) {
+      telemetryTimer = setTimeout(() => flushTelemetry(false), 2500);
+    }
+  }
+
+  window.SpeechTelemetry = { track, flush: flushTelemetry };
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushTelemetry(true);
+  });
+  window.addEventListener("pagehide", () => flushTelemetry(true));
+
+  // Capture browser-side runtime errors and unhandled promise rejections.
+  window.addEventListener("error", (event) => {
+    const src = (event.filename || "").split("/").pop() || "";
+    track(
+      "js_error",
+      {
+        error_code: event.error?.name || "Error",
+        error_detail: String(event.message || event.error?.message || "Uncaught error").slice(0, 180),
+        file: src,
+        line: event.lineno || 0,
+        col: event.colno || 0,
+      },
+      "error",
+      "error",
+    );
+  });
+
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    track(
+      "js_unhandled_rejection",
+      {
+        error_code: reason?.name || "UnhandledRejection",
+        error_detail: String(reason?.message || reason || "Unhandled promise rejection").slice(0, 180),
+      },
+      "error",
+      "error",
+    );
+  });
+
+  // Wrap SpeechCapture.open so meeting/mic capture opens and failures are logged cleanly.
+  if (window.SpeechCapture && typeof window.SpeechCapture.open === "function" && !window.SpeechCapture._telemetryWrapped) {
+    const origOpen = window.SpeechCapture.open.bind(window.SpeechCapture);
+    window.SpeechCapture.open = async (mode, onEnded, onLevel) => {
+      try {
+        const result = await origOpen(mode, onEnded, onLevel);
+        track("capture_opened", {
+          audio_source: mode || "microphone",
+          mic_attached: result?.micAttached !== false,
+        });
+        return result;
+      } catch (err) {
+        track(
+          "capture_error",
+          {
+            audio_source: mode || "microphone",
+            error_code: err?.name || "CaptureError",
+            error_detail: String(err?.message || err || "Capture failed").slice(0, 180),
+          },
+          "error",
+          "error",
+        );
+        throw err;
+      }
+    };
+    window.SpeechCapture._telemetryWrapped = true;
+  }
+
+  // Record session load context (no personal text).
+  track("app_loaded", {
+    mode: uiState.mode,
+    theme: root.dataset.theme || "light",
+    sidebar_collapsed: root.dataset.sidebarCollapsed === "1",
+    viewport: isMobileLayout() ? "narrow" : "desktop",
+    audio_source: audioSource ? audioSource.value : "microphone",
+  });
+
+  // Instrument high-signal user actions cleanly via existing controls & studio events.
+  if (themeToggle) themeToggle.addEventListener("click", () => track("theme_toggle", { theme: root.dataset.theme || "light" }));
+  if (collapseSidebarBtn) collapseSidebarBtn.addEventListener("click", () => track("sidebar_toggle", { collapsed: true }));
+  if (expandSidebarBtn) expandSidebarBtn.addEventListener("click", () => track("sidebar_toggle", { collapsed: false }));
+  if (newItemBtn) newItemBtn.addEventListener("click", () => track("new_item", { mode: uiState.mode }));
+  if (openSpotlightBtn) openSpotlightBtn.addEventListener("click", () => track("spotlight_open", { trigger: "button" }));
+  if (tabLiveFeed) tabLiveFeed.addEventListener("click", () => track("view_tab_switch", { tab: "feed" }));
+  if (tabFullText) tabFullText.addEventListener("click", () => track("view_tab_switch", { tab: "full" }));
+  if (tabAskMobile) tabAskMobile.addEventListener("click", () => track("view_tab_switch", { tab: "question" }));
+  if (jumpLatestBtn) jumpLatestBtn.addEventListener("click", () => track("jump_to_latest", {}));
+  if (catchUpBtn) catchUpBtn.addEventListener("click", () => track("catch_up_now", { chunk_index: uiState.chunkIndex }));
+  if (audioSource) audioSource.addEventListener("change", () => track("audio_source_change", { audio_source: audioSource.value }));
+  if (privateScope) privateScope.addEventListener("change", () => track("privacy_scope_toggle", { private: privateScope.checked }));
+  if (questionContext) questionContext.addEventListener("change", () => track("question_context_toggle", { enabled: questionContext.checked }));
+  if (clearAnchorBtn) clearAnchorBtn.addEventListener("click", () => track("question_anchor_clear", {}));
+  const qModeEl = $("questionMode");
+  if (qModeEl) qModeEl.addEventListener("change", () => track("question_mode_change", { question_mode: qModeEl.value }));
+  const draftBtnEl = $("draftQuestion");
+  if (draftBtnEl) {
+    draftBtnEl.addEventListener("click", () =>
+      track("question_draft_click", {
+        has_anchor: Boolean(uiState.anchorChunkId),
+        use_context: Boolean(questionContext && questionContext.checked),
+        has_refine: Boolean(questionRefine && questionRefine.value.trim()),
+      }),
+    );
+  }
+  if (sendRefineBtn) {
+    sendRefineBtn.addEventListener("click", () =>
+      track("question_refine_submit", { has_anchor: Boolean(uiState.anchorChunkId), trigger: "button" }),
+    );
+  }
+  if (questionRefine) {
+    questionRefine.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing && questionRefine.value.trim()) {
+        track("question_refine_submit", { has_anchor: Boolean(uiState.anchorChunkId), trigger: "enter" });
+      }
+    });
+  }
+  const copySuggEl = $("copySuggestion");
+  if (copySuggEl) copySuggEl.addEventListener("click", () => track("question_copy", {}));
+  const useQEl = $("useQuestion");
+  if (useQEl) useQEl.addEventListener("click", () => track("question_edit_above", {}));
+
+  const actionButtonMap = [
+    ["discard", "record_discard"],
+    ["copyNote", "copy_primary"],
+    ["copyTranscriptPath", "copy_transcript_path"],
+    ["retryTranscription", "retry_transcription"],
+    ["retryCleanup", "retry_cleanup"],
+    ["retryLecturePolish", "retry_polish"],
+    ["recoverAudio", "recover_audio"],
+  ];
+  actionButtonMap.forEach(([id, actionName]) => {
+    const node = $(id);
+    if (node) node.addEventListener("click", () => track(actionName, { mode: uiState.mode }));
+  });
+
+  if (courseFilters) {
+    courseFilters.addEventListener("click", (event) => {
+      if (event.target.closest(".course-chip")) {
+        track("course_filter_select", { filtered: Boolean(uiState.activeCourse) });
+      }
+    });
+  }
+
+  if (liveFeedList) {
+    liveFeedList.addEventListener("click", (event) => {
+      if (event.target.closest(".feed-ask-btn")) {
+        track("question_anchor_toggle", { anchored: Boolean(uiState.anchorChunkId) });
+      } else if (event.target.closest("#meetingSourceTip button")) {
+        track("meeting_source_tip_clicked", {});
+      }
+    });
+  }
+
+  window.addEventListener("speech:mode", (event) => {
+    track("mode_switch", { mode: event.detail?.mode || "lecture" });
+  });
+
+  window.addEventListener("speech:recording", (event) => {
+    const nowRec = Boolean(event.detail?.recording);
+    if (nowRec && !lastRecordingState) {
+      lastRecordingStartedAt = Date.now();
+      track("record_start", {
+        mode: event.detail?.mode || uiState.mode,
+        audio_source: audioSource ? audioSource.value : "microphone",
+      });
+    } else if (!nowRec && lastRecordingState) {
+      const durationS = lastRecordingStartedAt ? Math.round((Date.now() - lastRecordingStartedAt) / 1000) : 0;
+      track("record_stop", {
+        mode: event.detail?.mode || uiState.mode,
+        audio_source: audioSource ? audioSource.value : "microphone",
+        duration_s: durationS,
+      });
+      lastRecordingStartedAt = 0;
+    }
+    lastRecordingState = nowRec;
+  });
+
+  window.addEventListener("speech:session", (event) => {
+    const sid = event.detail?.session?.id || null;
+    if (sid && sid !== lastTipSessionId && $("meetingSourceTip")) {
+      lastTipSessionId = sid;
+      track("meeting_source_tip_shown", { audio_source: audioSource ? audioSource.value : "microphone" }, "metric", "warning");
+    }
+  });
+
+  const captureNoticeEl = $("captureNotice");
+  if (captureNoticeEl) {
+    let lastNotice = "";
+    new MutationObserver(() => {
+      const text = (captureNoticeEl.textContent || "").trim();
+      if (!text || text === lastNotice) return;
+      lastNotice = text;
+      track(
+        "capture_notice",
+        { error_detail: text.slice(0, 180) },
+        "error",
+        "warning",
+      );
+    }).observe(captureNoticeEl, { childList: true, characterData: true, subtree: true });
+  }
 })();

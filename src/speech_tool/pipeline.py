@@ -26,6 +26,7 @@ from speech_tool.store import EventStore
 from speech_tool.transcript_quality import is_noise_transcript
 from speech_tool.polish_quality import polish_quality_issue
 from speech_tool.logging_setup import log_event
+from speech_tool.telemetry import DeploymentLog
 
 log = logging.getLogger(__name__)
 
@@ -80,8 +81,17 @@ class Pipeline:
         self._polish_provider_detail: str | None = None
         self._asr_warmup_state = "ready" if not callable(getattr(self.asr, "warmup", None)) else "pending"
         self._asr_warmup_error: str | None = None
+        self._telemetry = DeploymentLog(
+            log_dir=store.root / "runtime" / "logs", mirror_to_logger=False
+        )
         if auto_start:
             self.recover_and_resume()
+
+    def _emit_telemetry(self, **kwargs) -> None:
+        try:
+            self._telemetry.record(source="pipeline", **kwargs)
+        except Exception:
+            pass
 
     def asr_status(self) -> dict:
         return {
@@ -288,6 +298,17 @@ class Pipeline:
                 result="error",
                 exc_info=True,
             )
+            self._emit_telemetry(
+                name="asr_warmup_failed",
+                kind="error",
+                level="error",
+                meta={
+                    "model": model,
+                    "error_code": type(exc).__name__,
+                    "error_detail": str(exc)[:180],
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                },
+            )
             raise
         self._asr_warmup_state = "ready"
         self._asr_warmup_error = None
@@ -299,6 +320,15 @@ class Pipeline:
             model=model,
             elapsed_s=time.monotonic() - started,
             result="ok",
+        )
+        self._emit_telemetry(
+            name="asr_warmup_ready",
+            kind="metric",
+            level="info",
+            meta={
+                "model": model,
+                "elapsed_s": round(time.monotonic() - started, 3),
+            },
         )
 
     def _submit_asr(self, event_id: str, fn: Callable[[], None]) -> None:
@@ -502,6 +532,27 @@ class Pipeline:
                 result="ok",
                 kind=event.kind,
             )
+            cleaned_text = (result.text or "").strip()
+            outcome = (
+                "empty"
+                if not cleaned_text
+                else ("noise" if is_noise_transcript(cleaned_text, event.duration_seconds or 0) else "speech")
+            )
+            self._emit_telemetry(
+                name="asr_completed",
+                kind="metric",
+                level="warning" if outcome == "empty" else "info",
+                session_id=event.session_id,
+                event_id=event_id,
+                meta={
+                    "kind": event.kind,
+                    "outcome": outcome,
+                    "model": result.model,
+                    "duration_s": round(event.duration_seconds or 0.0, 2),
+                    "elapsed_s": round(result.elapsed_seconds, 3),
+                    "rtf": round(result.rtf, 3),
+                },
+            )
         except Exception as exc:
             log_event(
                 log,
@@ -514,6 +565,19 @@ class Pipeline:
                 elapsed_s=time.monotonic() - started,
                 result="error",
                 exc_info=True,
+            )
+            self._emit_telemetry(
+                name="asr_failed",
+                kind="error",
+                level="error",
+                session_id=event.session_id,
+                event_id=event_id,
+                meta={
+                    "kind": event.kind,
+                    "error_code": type(exc).__name__,
+                    "error_detail": str(exc)[:180],
+                    "elapsed_s": round(time.monotonic() - started, 3),
+                },
             )
             self._update_event(
                 event_id,
@@ -676,6 +740,19 @@ class Pipeline:
                     polish_status="failed",
                     lm_version=result.version if result else "error",
                     last_error=message,
+                )
+                ver = result.version if result else "exception"
+                self._emit_telemetry(
+                    name="polish_quality_rejected" if ver == "quality_rejected" else "polish_failed",
+                    kind="metric" if ver == "quality_rejected" else "error",
+                    level="warning" if ver == "quality_rejected" else "error",
+                    session_id=event.session_id,
+                    event_id=event_id,
+                    meta={
+                        "lm_version": ver,
+                        "error_code": ver,
+                        "error_detail": message[:180],
+                    },
                 )
                 return
             self.store.write_polished_transcript(event_id, result.text)

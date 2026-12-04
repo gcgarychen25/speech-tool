@@ -6,7 +6,7 @@ import time
 from typing import Optional, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -18,6 +18,7 @@ from speech_tool.polish_quality import polish_quality_issue
 from speech_tool.store import EventStore, NoteRevisionConflict, SessionRevisionConflict
 from speech_tool.transcript_quality import is_noise_transcript
 from speech_tool.logging_setup import log_event
+from speech_tool.telemetry import ACTIVITY_LOG_NAME, DeploymentLog, normalize_api_path
 
 STATIC_DIR = Path(__file__).resolve().parent.parent.parent / "web"
 AUDIO_STORE_FAILURE = "Audio could not be stored; original upload retained in browser"
@@ -232,8 +233,79 @@ class EventView(BaseModel):
 def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
     pipe = pipeline or Pipeline(store)
     app = FastAPI(title="Speech Tool")
+    activity_log = DeploymentLog(log_dir=store.root / "runtime" / "logs")
+    app.state.activity_log = activity_log
     if STATIC_DIR.exists():
         app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
+
+    @app.middleware("http")
+    async def telemetry_middleware(request: Request, call_next):
+        path = request.url.path
+        if not path.startswith("/api/") or path.startswith("/api/telemetry"):
+            return await call_next(request)
+        started = time.monotonic()
+        method = request.method.upper()
+        route = normalize_api_path(path)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+            activity_log.record(
+                name="api_exception",
+                kind="error",
+                source="server",
+                level="error",
+                meta={
+                    "method": method,
+                    "route": route,
+                    "elapsed_ms": elapsed_ms,
+                    "error_code": type(exc).__name__,
+                    "error_detail": str(exc)[:180],
+                },
+            )
+            raise
+        status = response.status_code
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        if status >= 500:
+            activity_log.record(
+                name="api_error",
+                kind="error",
+                source="server",
+                level="error",
+                meta={
+                    "method": method,
+                    "route": route,
+                    "status_code": status,
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+        elif status >= 400:
+            activity_log.record(
+                name="api_client_error",
+                kind="error",
+                source="server",
+                level="warning",
+                meta={
+                    "method": method,
+                    "route": route,
+                    "status_code": status,
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+        elif method in {"POST", "PATCH", "DELETE"}:
+            activity_log.record(
+                name=f"api_{method.lower()}",
+                kind="action",
+                source="server",
+                level="info",
+                meta={
+                    "method": method,
+                    "route": route,
+                    "status_code": status,
+                    "elapsed_ms": elapsed_ms,
+                },
+            )
+        return response
 
     def view(event_id: str, include_text: bool = False) -> EventView:
         event = store.get(event_id)
@@ -634,6 +706,66 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             "polish": polish,
             "calendar_helper": helper_present(),
             "index": store.index.stats(),
+            "deployment_log": {
+                "enabled": True,
+                "file": ACTIVITY_LOG_NAME,
+            },
+        }
+
+    @app.post("/api/telemetry")
+    async def ingest_telemetry(request: Request):
+        raw = await request.body()
+        if not raw or len(raw) > 65536:
+            return {"ok": True, "accepted": 0}
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="ignore"))
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, "Invalid telemetry payload")
+        items = payload.get("events") if isinstance(payload, dict) and isinstance(payload.get("events"), list) else [payload]
+        accepted = 0
+        for item in items[:50]:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            kind = str(item.get("kind") or "action")
+            level = str(item.get("level") or ("error" if kind == "error" else "info"))
+            activity_log.record(
+                name=name,
+                kind=kind,
+                source="client",
+                level=level,
+                session_id=item.get("session_id"),
+                event_id=item.get("event_id"),
+                meta=item.get("meta") if isinstance(item.get("meta"), dict) else None,
+            )
+            accepted += 1
+        return {"ok": True, "accepted": accepted}
+
+    @app.get("/api/telemetry/summary")
+    def telemetry_summary(
+        days: float = Query(default=7.0, gt=0.0, le=365.0),
+        release: Optional[str] = Query(default=None),
+    ):
+        return activity_log.summarize(days=days, release_id=release or None)
+
+    @app.get("/api/telemetry/recent")
+    def telemetry_recent(
+        limit: int = Query(default=50, ge=1, le=500),
+        kind: Optional[str] = Query(default=None),
+        level: Optional[str] = Query(default=None),
+        source: Optional[str] = Query(default=None),
+        release: Optional[str] = Query(default=None),
+    ):
+        return {
+            "entries": activity_log.recent(
+                limit=limit,
+                kind=kind or None,
+                level=level or None,
+                source=source or None,
+                release_id=release or None,
+            )
         }
 
     @app.get("/api/stream")
@@ -671,12 +803,26 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
         kinds: Optional[str] = Query(default=None),
         limit: int = Query(default=10, ge=1, le=50),
     ):
+        started = time.monotonic()
         kind_list = [k.strip() for k in (kinds or "").split(",") if k.strip()] or None
+        results = store.index.search(
+            q, kinds=kind_list, limit=limit, exclude_private=True
+        )
+        if q.strip():
+            activity_log.record(
+                name="context_search",
+                kind="action",
+                source="server",
+                level="info",
+                meta={
+                    "query_len": len(q.strip()),
+                    "result_count": len(results),
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                },
+            )
         return {
             "query": q,
-            "results": store.index.search(
-                q, kinds=kind_list, limit=limit, exclude_private=True
-            ),
+            "results": results,
         }
 
     @app.post("/api/context/inbox")
@@ -1102,6 +1248,21 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             elapsed_s=time.monotonic() - started,
             model=result.model,
             result="ok",
+        )
+        activity_log.record(
+            name="question_crafted",
+            kind="action",
+            source="server",
+            level="info",
+            session_id=session_id,
+            meta={
+                "mode": body.mode,
+                "used_context": bool(body.use_context),
+                "has_anchor": bool(body.anchor_chunk_id),
+                "has_refine": bool((body.refine or "").strip()),
+                "model": result.model,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+            },
         )
         return store.append_question(
             session_id,
