@@ -220,14 +220,32 @@ def test_startup_and_cli_telemetry_subcommand(tmp_path, capsys):
     log_dir = tmp_path / "runtime" / "logs"
     configure_logging(role="server", log_dir=log_dir, stream=False, force=True)
     log_startup(role="server", log_dir=log_dir)
+    log_startup(role="retention", log_dir=log_dir)
 
     cli_main(["telemetry", "--data-dir", str(tmp_path), "--days", "7", "--json"])
     out = capsys.readouterr().out
     payload = json.loads(out)
     assert any(d["name"] == "service_started" for d in payload["deployments"])
+    # Hourly retention cron runs must not crowd out real deployments.
+    assert all(d.get("meta", {}).get("role") != "retention" for d in payload["deployments"])
 
     cli_main(["telemetry", "--data-dir", str(tmp_path), "--recent", "5"])
     recent_out = capsys.readouterr().out
     assert "service_started" in recent_out
     sample_uuid = "-".join(["12345678", "1234", "1234", "1234", "1234567890ab"])
     assert normalize_api_path(f"/api/sessions/{sample_uuid}/questions") == "/api/sessions/{id}/questions"
+
+
+def test_calendar_notice_redacted_and_excluded_from_error_hotspots(tmp_path):
+    dlog = DeploymentLog(log_dir=tmp_path / "logs", mirror_to_logger=False)
+    entry = dlog.record(
+        name="capture_notice",
+        kind="error",
+        source="client",
+        level="warning",
+        meta={"error_detail": "Course from Calendar · Secret Seminar Title"},
+    )
+    assert "Secret Seminar Title" not in entry["meta"]["error_detail"]
+    assert "[redacted]" in entry["meta"]["error_detail"]
+    summary = dlog.summarize(days=7)
+    assert summary["error_hotspots"] == []

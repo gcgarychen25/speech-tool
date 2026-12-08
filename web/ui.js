@@ -1244,14 +1244,26 @@
 
   const captureNoticeEl = $("captureNotice");
   if (captureNoticeEl) {
-    let lastNotice = "";
+    let lastNoticeCode = "";
+    const classifyCaptureNotice = (text) => {
+      if (!text || text.startsWith("Course from Calendar")) return null;
+      const low = text.toLowerCase();
+      if (low.includes("history could not refresh")) return "history_refresh_failed";
+      if (low.includes("meeting sharing ended")) return "meeting_share_ended";
+      if (low.includes("audio backup failed")) return "audio_backup_failed";
+      if (low.includes("setup failed")) return "capture_setup_failed";
+      if (low.includes("unsaved") || low.includes("only in this tab")) return "unsaved_retention_notice";
+      if (low.includes("recovery")) return "recovery_attention";
+      return "capture_notice_other";
+    };
     new MutationObserver(() => {
       const text = (captureNoticeEl.textContent || "").trim();
-      if (!text || text === lastNotice) return;
-      lastNotice = text;
+      const code = classifyCaptureNotice(text);
+      if (!code || code === lastNoticeCode) return;
+      lastNoticeCode = code;
       track(
         "capture_notice",
-        { error_detail: text.slice(0, 180) },
+        { error_code: code },
         "error",
         "warning",
       );

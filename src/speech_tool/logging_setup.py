@@ -326,8 +326,8 @@ def log_startup(role: str = "server", log_dir: Path | None = None) -> None:
         from speech_tool.telemetry import DeploymentLog
 
         DeploymentLog(log_dir=directory, mirror_to_logger=False).record(
-            name="service_started",
-            kind="deploy",
+            name="service_started" if role == "server" else "retention_run_started",
+            kind="deploy" if role == "server" else "metric",
             source="deploy",
             level="info",
             release_id=info.get("release_id"),

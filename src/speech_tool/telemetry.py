@@ -34,6 +34,7 @@ _VALID_KINDS = {"action", "error", "deploy", "metric"}
 _VALID_LEVELS = {"info", "warning", "error"}
 _NAME_RE = re.compile(r"[^a-z0-9_.:-]+")
 _HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
+_CALENDAR_TITLE_RE = re.compile(r"(?i)(course from calendar\s*[·:-]\s*).*$")
 _UUID_SEG_RE = re.compile(
     r"/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
@@ -84,6 +85,7 @@ def _sanitize_name(value: str, fallback: str = "unknown") -> str:
 def _sanitize_text(value: str, max_len: int = _MAX_STRING_LEN) -> str:
     text = redact(value or "")
     text = _HOME_PATH_RE.sub("<home>", text)
+    text = _CALENDAR_TITLE_RE.sub(r"\1[redacted]", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_len:
         return text[: max_len - 1] + "…"
@@ -349,6 +351,8 @@ class DeploymentLog:
                 rel_stat["last_seen"] = ts
 
             if kind == "deploy":
+                if meta.get("role") == "retention":
+                    continue
                 deployments.append(
                     {
                         "ts": ts,
@@ -369,6 +373,9 @@ class DeploymentLog:
                     asr_outcomes[str(meta["outcome"])] += 1
 
             if kind == "error" or level == "error":
+                detail_raw = str(meta.get("error_detail") or "")
+                if name == "capture_notice" and detail_raw.lower().startswith("course from calendar"):
+                    continue
                 rel_stat["errors"] += 1
                 signature = str(
                     meta.get("error_code")

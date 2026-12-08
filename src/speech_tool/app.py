@@ -1575,10 +1575,28 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
             )
         except CaptureConflict as exc:
             incoming.unlink(missing_ok=True)
-            raise HTTPException(409, public_client_message(exc, "This recording conflicts with one already stored")) from exc
+            detail = public_client_message(exc, "This recording conflicts with one already stored")
+            activity_log.record(
+                name="event_ingest_rejected",
+                kind="error",
+                source="server",
+                level="warning",
+                session_id=session_id,
+                meta={"status_code": 409, "error_code": type(exc).__name__, "error_detail": detail},
+            )
+            raise HTTPException(409, detail) from exc
         except Exception as exc:
             incoming.unlink(missing_ok=True)
-            raise HTTPException(400, public_client_message(exc, AUDIO_STORE_FAILURE)) from exc
+            detail = public_client_message(exc, AUDIO_STORE_FAILURE)
+            activity_log.record(
+                name="event_ingest_rejected",
+                kind="error",
+                source="server",
+                level="warning",
+                session_id=session_id,
+                meta={"status_code": 400, "error_code": type(exc).__name__, "error_detail": detail},
+            )
+            raise HTTPException(400, detail) from exc
         incoming.unlink(missing_ok=True)
         return view(event_id)
 

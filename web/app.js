@@ -1896,8 +1896,24 @@ async function uploadLectureChunk(blob, sessionId, index, captureId) {
     body: form,
   });
 }
+const BLOCKED_CAPTURES_KEY = "speech-blocked-captures";
+function loadBlockedCaptures() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BLOCKED_CAPTURES_KEY) || "[]");
+    return new Set(Array.isArray(raw) ? raw.filter((id) => typeof id === "string" && id) : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+function saveBlockedCaptures() {
+  try {
+    const ids = [...blockedCaptures].slice(-500);
+    if (ids.length) localStorage.setItem(BLOCKED_CAPTURES_KEY, JSON.stringify(ids));
+    else localStorage.removeItem(BLOCKED_CAPTURES_KEY);
+  } catch (_) {}
+}
 const uploadingCaptures = new Map();
-const blockedCaptures = new Set();
+const blockedCaptures = loadBlockedCaptures();
 const unjournaledCaptures = [];
 let recoveryBusy = false;
 async function listRecoverableCaptures() {
@@ -1932,10 +1948,12 @@ async function sendCapture(row) {
         const held = unjournaledCaptures.findIndex((item) => item.id === row.id);
         if (held >= 0) unjournaledCaptures.splice(held, 1);
         blockedCaptures.delete(row.id);
+        saveBlockedCaptures();
         return saved;
       } catch (error) {
         if (error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) {
           blockedCaptures.add(row.id);
+          saveBlockedCaptures();
           throw error;
         }
         if (attempt === 2 || !navigator.onLine) throw error;
@@ -2432,6 +2450,7 @@ async function forgetDiscardedLecturePart(captureId) {
   const held = unjournaledCaptures.findIndex((item) => item.id === captureId);
   if (held >= 0) unjournaledCaptures.splice(held, 1);
   blockedCaptures.delete(captureId);
+  saveBlockedCaptures();
   return true;
 }
 function discardFailureStatus(error, droppedLecturePart, backupEverDurable = false) {

@@ -648,13 +648,18 @@ def test_google_meet_capture_safeguards():
     # UI exposes Google Meet capture clearly and surfaces an inline tip on silent mic-only sessions.
     assert "Google Meet / Tab + Mic" in html
     assert "capture.js?v=3" in html
-    assert "ui.js?v=5" in html
+    assert "ui.js?v=6" in html
     assert "meetingSourceTip" in ui
     # Active deployment telemetry reporter captures browser actions and errors cleanly.
     assert "/api/telemetry" in ui
     assert "unhandledrejection" in ui
     assert "capture_error" in ui
     assert "navigator.sendBeacon" in ui
+    assert "classifyCaptureNotice" in ui
+    # Permanently rejected recovery chunks stay blocked across tab reloads until manual Recover audio.
+    app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+    assert "speech-blocked-captures" in app_js
+    assert "saveBlockedCaptures()" in app_js
     # Question List (Ideas) panel lives under Craft a Question with credit-safe controls.
     assert 'id="qTabCraft"' in html
     assert 'id="qTabIdeas"' in html
