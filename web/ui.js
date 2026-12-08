@@ -384,6 +384,7 @@
         if (window.matchMedia && window.matchMedia("(max-width: 820px)").matches) {
           setActiveTab("question");
         }
+        window.dispatchEvent(new CustomEvent("speech:question-panel", { detail: { panel: "craft" } }));
         if (questionOut) questionOut.focus();
       });
 
@@ -1256,4 +1257,388 @@
       );
     }).observe(captureNoticeEl, { childList: true, characterData: true, subtree: true });
   }
+
+  /* ==================== QUESTION LIST (IDEAS) CONTROLLER ==================== */
+  const qTabCraft = $("qTabCraft");
+  const qTabIdeas = $("qTabIdeas");
+  const qIdeasBadge = $("qIdeasBadge");
+  const qCraftPanel = $("qCraftPanel");
+  const qIdeasPanel = $("qIdeasPanel");
+  const questionModeSelect = $("questionMode");
+  const proposeIdeasBtn = $("proposeIdeasBtn");
+  const proposeIdeasLabel = $("proposeIdeasLabel");
+  const ideasAutoToggle = $("ideasAutoToggle");
+  const ideasAutoPill = $("ideasAutoPill");
+  const ideasStatus = $("ideasStatus");
+  const ideasList = $("ideasList");
+
+  const IDEAS_AUTO_MIN_MS = 5 * 60 * 1000;
+  const IDEAS_AUTO_MIN_NEW_CHUNKS = 3;
+
+  const ideasState = {
+    panel: "craft",
+    sessionId: null,
+    ideas: [],
+    updatedAt: null,
+    chunkCount: 0,
+    currentSpeechChunks: 0,
+    hasNewTranscript: false,
+    loading: false,
+    autoEnabled: (() => {
+      try { return localStorage.getItem("speech-ideas-auto") === "1"; } catch (_) { return false; }
+    })(),
+    lastAutoAttemptAt: 0,
+  };
+
+  function countSpeechChunks(session) {
+    const chunks = Array.isArray(session?.chunks) ? session.chunks : [];
+    let count = 0;
+    for (const c of chunks) {
+      if (!c.skip_merge && (c.raw_transcript || "").trim()) count += 1;
+    }
+    return count;
+  }
+
+  function formatShortClock(isoStr) {
+    if (!isoStr) return "";
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return "";
+    return dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  function setQuestionPanel(panel) {
+    ideasState.panel = panel === "ideas" ? "ideas" : "craft";
+    const isCraft = ideasState.panel === "craft";
+    if (qTabCraft) {
+      qTabCraft.classList.toggle("active", isCraft);
+      qTabCraft.setAttribute("aria-selected", String(isCraft));
+    }
+    if (qTabIdeas) {
+      qTabIdeas.classList.toggle("active", !isCraft);
+      qTabIdeas.setAttribute("aria-selected", String(!isCraft));
+    }
+    if (qCraftPanel) qCraftPanel.hidden = !isCraft;
+    if (qIdeasPanel) qIdeasPanel.hidden = isCraft;
+    if (questionModeSelect) questionModeSelect.hidden = !isCraft;
+  }
+
+  function setIdeasStatus(msg, state = "idle") {
+    if (!ideasStatus) return;
+    ideasStatus.textContent = msg;
+    ideasStatus.dataset.state = state;
+  }
+
+  function syncIdeasControls() {
+    const sid = activeSessionId();
+    const speechCount = ideasState.currentSpeechChunks;
+    const newChunks = ideasState.updatedAt
+      ? Math.max(0, speechCount - ideasState.chunkCount)
+      : speechCount;
+    const hasIdeas = ideasState.ideas.length > 0;
+    const isPrivate = Boolean(uiState.session && uiState.session.privacy_scope === "private");
+
+    if (qIdeasBadge) {
+      if (hasIdeas) {
+        qIdeasBadge.textContent = String(ideasState.ideas.length);
+        qIdeasBadge.hidden = false;
+      } else {
+        qIdeasBadge.hidden = true;
+      }
+    }
+
+    if (ideasAutoToggle) ideasAutoToggle.checked = ideasState.autoEnabled;
+    if (ideasAutoPill) ideasAutoPill.classList.toggle("is-on", ideasState.autoEnabled);
+
+    if (proposeIdeasBtn && proposeIdeasLabel) {
+      proposeIdeasBtn.disabled = ideasState.loading || !sid || isPrivate || speechCount === 0;
+      if (ideasState.loading) {
+        proposeIdeasLabel.textContent = "Proposing…";
+      } else if (!hasIdeas) {
+        proposeIdeasLabel.textContent = "Propose questions";
+      } else if (newChunks > 0 || ideasState.hasNewTranscript) {
+        proposeIdeasLabel.textContent = newChunks > 0
+          ? `Update ideas (${newChunks} new)`
+          : "Update ideas";
+      } else {
+        proposeIdeasLabel.textContent = "New angles";
+      }
+    }
+
+    if (!ideasState.loading && ideasStatus && ideasStatus.dataset.state !== "error") {
+      if (!sid) {
+        setIdeasStatus("Start or open a lecture to propose questions.");
+      } else if (isPrivate) {
+        setIdeasStatus("Private (local only) is on — cloud question proposals are paused.");
+      } else if (speechCount === 0) {
+        setIdeasStatus("Waiting for the first transcribed spoken segment.");
+      } else if (ideasState.updatedAt) {
+        const when = formatShortClock(ideasState.updatedAt);
+        const tail = newChunks > 0
+          ? ` · ${newChunks} new part${newChunks === 1 ? "" : "s"} since`
+          : " · up to date with transcript";
+        setIdeasStatus(`Updated ${when || "just now"}${tail}`);
+      } else {
+        setIdeasStatus(
+          `${speechCount} spoken part${speechCount === 1 ? "" : "s"} ready · on-demand to save LLM credits.`,
+        );
+      }
+    }
+  }
+
+  function applyIdeaToCraft(idea) {
+    if (!idea || !idea.question) return;
+    if (questionOut) {
+      questionOut.value = idea.question;
+      questionOut.dispatchEvent(new Event("input"));
+    }
+    if (suggestedQuestion && questionSuggestion) {
+      const labelEl = $("suggestionLabel");
+      if (labelEl) labelEl.textContent = "Ready to ask out loud";
+      suggestedQuestion.textContent = idea.question;
+      questionSuggestion.hidden = false;
+      syncQuestionEmptyHint();
+    }
+    setQuestionPanel("craft");
+    track("question_idea_use", { tag: idea.tag || "ask" });
+    if (questionRefine) questionRefine.focus();
+  }
+
+  async function dismissIdea(idea) {
+    const sid = activeSessionId();
+    if (!sid || !idea?.id) return;
+    ideasState.ideas = ideasState.ideas.filter((item) => item.id !== idea.id);
+    renderIdeasList();
+    syncIdeasControls();
+    track("question_idea_dismiss", { tag: idea.tag || "ask" });
+    try {
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(sid)}/question-ideas/${encodeURIComponent(idea.id)}`,
+        { method: "DELETE" },
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (activeSessionId() === sid) {
+          applyIdeasPayload(sid, data);
+        }
+      }
+    } catch (_) {}
+  }
+
+  function renderIdeasList() {
+    if (!ideasList) return;
+    ideasList.replaceChildren();
+    if (!ideasState.ideas.length) {
+      const empty = document.createElement("div");
+      empty.className = "q-empty-cue";
+      empty.innerHTML =
+        "Too many thoughts at once? Click <strong>Propose questions</strong> to get 3–4 sharp, speakable questions from what was just discussed.";
+      ideasList.appendChild(empty);
+      return;
+    }
+
+    ideasState.ideas.forEach((idea) => {
+      const card = document.createElement("article");
+      card.className = "idea-card";
+      card.tabIndex = 0;
+
+      const head = document.createElement("div");
+      head.className = "idea-card-head";
+
+      const tag = document.createElement("span");
+      tag.className = "idea-tag";
+      tag.textContent = idea.tag || "Ask";
+      head.appendChild(tag);
+
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "idea-dismiss";
+      dismissBtn.textContent = "×";
+      dismissBtn.title = "Dismiss (already answered or not needed)";
+      dismissBtn.setAttribute("aria-label", "Dismiss question idea");
+      dismissBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        dismissIdea(idea);
+      });
+      head.appendChild(dismissBtn);
+
+      const qEl = document.createElement("p");
+      qEl.className = "idea-question";
+      qEl.textContent = idea.question || "";
+
+      card.appendChild(head);
+      card.appendChild(qEl);
+
+      if (idea.why) {
+        const whyEl = document.createElement("p");
+        whyEl.className = "idea-why";
+        whyEl.textContent = idea.why;
+        card.appendChild(whyEl);
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "idea-foot";
+      const useLink = document.createElement("span");
+      useLink.className = "idea-use-link";
+      useLink.textContent = "Use & refine →";
+      foot.appendChild(useLink);
+      card.appendChild(foot);
+
+      card.addEventListener("click", () => applyIdeaToCraft(idea));
+      card.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          applyIdeaToCraft(idea);
+        }
+      });
+
+      ideasList.appendChild(card);
+    });
+  }
+
+  function applyIdeasPayload(sid, data) {
+    ideasState.sessionId = sid;
+    ideasState.ideas = Array.isArray(data?.ideas) ? data.ideas : [];
+    ideasState.updatedAt = data?.updated_at || null;
+    ideasState.chunkCount = Number(data?.chunk_count || 0);
+    if (typeof data?.current_speech_chunks === "number") {
+      ideasState.currentSpeechChunks = data.current_speech_chunks;
+    }
+    ideasState.hasNewTranscript = Boolean(data?.has_new_transcript);
+    renderIdeasList();
+    syncIdeasControls();
+  }
+
+  async function loadCachedIdeas(sid) {
+    if (!sid) {
+      applyIdeasPayload(null, { ideas: [], current_speech_chunks: 0 });
+      return;
+    }
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/question-ideas`, {
+        cache: "no-store",
+      });
+      if (!res.ok || activeSessionId() !== sid) return;
+      const data = await res.json();
+      applyIdeasPayload(sid, data);
+    } catch (_) {}
+  }
+
+  async function requestQuestionIdeas(trigger = "manual", force = false) {
+    const sid = activeSessionId();
+    if (!sid || ideasState.loading) return;
+    ideasState.loading = true;
+    setIdeasStatus(
+      trigger === "auto"
+        ? "Updating question ideas from new transcript…"
+        : "Proposing sharp questions from this session…",
+      "loading",
+    );
+    syncIdeasControls();
+    track("question_ideas_trigger", { trigger, force });
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/question-ideas`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ trigger, force, count: 4 }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (activeSessionId() !== sid) return;
+      if (!res.ok) {
+        const msg = typeof data?.detail === "string" ? data.detail : "Could not propose questions right now.";
+        setIdeasStatus(msg, "error");
+        return;
+      }
+      ideasState.lastAutoAttemptAt = Date.now();
+      setIdeasStatus("", "idle");
+      applyIdeasPayload(sid, data);
+    } catch (_) {
+      if (activeSessionId() === sid) {
+        setIdeasStatus("Could not reach the question helper. Try again when ready.", "error");
+      }
+    } finally {
+      ideasState.loading = false;
+      syncIdeasControls();
+    }
+  }
+
+  function maybeAutoRefreshIdeas(session) {
+    if (!ideasState.autoEnabled || ideasState.loading || !uiState.recording) return;
+    if (!session || !session.id || session.privacy_scope === "private") return;
+    const speechCount = countSpeechChunks(session);
+    const newChunks = ideasState.updatedAt
+      ? Math.max(0, speechCount - ideasState.chunkCount)
+      : speechCount;
+    if (newChunks < IDEAS_AUTO_MIN_NEW_CHUNKS) return;
+    const lastMs = ideasState.updatedAt
+      ? new Date(ideasState.updatedAt).getTime()
+      : ideasState.lastAutoAttemptAt;
+    if (lastMs && Date.now() - lastMs < IDEAS_AUTO_MIN_MS) return;
+    ideasState.lastAutoAttemptAt = Date.now();
+    requestQuestionIdeas("auto", false);
+  }
+
+  if (qTabCraft) {
+    qTabCraft.addEventListener("click", () => {
+      setQuestionPanel("craft");
+      track("question_panel_tab", { tab: "craft" });
+    });
+  }
+  if (qTabIdeas) {
+    qTabIdeas.addEventListener("click", () => {
+      setQuestionPanel("ideas");
+      track("question_panel_tab", { tab: "ideas" });
+      const sid = activeSessionId();
+      if (sid && ideasState.sessionId !== sid) loadCachedIdeas(sid);
+      syncIdeasControls();
+    });
+  }
+  if (proposeIdeasBtn) {
+    proposeIdeasBtn.addEventListener("click", () => {
+      const hasIdeas = ideasState.ideas.length > 0;
+      const newChunks = ideasState.updatedAt
+        ? Math.max(0, ideasState.currentSpeechChunks - ideasState.chunkCount)
+        : ideasState.currentSpeechChunks;
+      const force = hasIdeas && newChunks === 0 && !ideasState.hasNewTranscript;
+      requestQuestionIdeas("manual", force);
+    });
+  }
+  if (ideasAutoToggle) {
+    ideasAutoToggle.checked = ideasState.autoEnabled;
+    ideasAutoToggle.addEventListener("change", () => {
+      ideasState.autoEnabled = ideasAutoToggle.checked;
+      try {
+        localStorage.setItem("speech-ideas-auto", ideasState.autoEnabled ? "1" : "0");
+      } catch (_) {}
+      syncIdeasControls();
+      track("question_ideas_auto_toggle", { enabled: ideasState.autoEnabled });
+      if (ideasState.autoEnabled && uiState.session) {
+        maybeAutoRefreshIdeas(uiState.session);
+      }
+    });
+  }
+  window.addEventListener("speech:question-panel", (event) => {
+    setQuestionPanel(event.detail?.panel || "craft");
+  });
+  window.addEventListener("speech:session", (event) => {
+    const session = event.detail?.session || null;
+    const seed = Boolean(event.detail?.seed);
+    const sid = session?.id || null;
+    ideasState.currentSpeechChunks = countSpeechChunks(session);
+    if (!sid) {
+      applyIdeasPayload(null, { ideas: [], current_speech_chunks: 0 });
+      return;
+    }
+    if (seed || ideasState.sessionId !== sid) {
+      ideasState.sessionId = sid;
+      if (ideasStatus) ideasStatus.dataset.state = "idle";
+      loadCachedIdeas(sid);
+    } else {
+      syncIdeasControls();
+      maybeAutoRefreshIdeas(session);
+    }
+  });
+  if (privateScope) {
+    privateScope.addEventListener("change", syncIdeasControls);
+  }
+  syncIdeasControls();
 })();

@@ -23,6 +23,7 @@ EDITED_TRANSCRIPT = "transcript.edited.txt"
 ASR_EDITED_TRANSCRIPT = "transcript.asr.edited.txt"
 POLISHED_EDITED_TRANSCRIPT = "transcript.polished.edited.txt"
 QUESTIONS_JSONL = "questions.jsonl"
+QUESTION_IDEAS_JSON = "question_ideas.json"
 LISTENER_NOTES = "listener_notes.txt"
 CORRECTIONS_JSONL = "corrections.jsonl"
 EVENT_JSON = "event.json"
@@ -1047,6 +1048,70 @@ class EventStore:
 
     def questions_path(self, session_id: str) -> Path:
         return self._session_dir(session_id) / QUESTIONS_JSONL
+
+    def question_ideas_path(self, session_id: str) -> Path:
+        return self._session_dir(session_id) / QUESTION_IDEAS_JSON
+
+    def read_question_ideas(self, session_id: str) -> dict:
+        self.get_session(session_id)
+        path = self.question_ideas_path(session_id)
+        empty = {
+            "session_id": session_id,
+            "ideas": [],
+            "dismissed": [],
+            "updated_at": None,
+            "chunk_count": 0,
+            "transcript_hash": "",
+            "model": "",
+            "version": "",
+        }
+        if not path.exists():
+            return empty
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return empty
+        if not isinstance(data, dict):
+            return empty
+        empty.update(data)
+        if not isinstance(empty.get("ideas"), list):
+            empty["ideas"] = []
+        if not isinstance(empty.get("dismissed"), list):
+            empty["dismissed"] = []
+        return empty
+
+    @session_locked
+    def write_question_ideas(self, session_id: str, payload: dict) -> dict:
+        existing = self.read_question_ideas(session_id)
+        merged = dict(existing)
+        merged.update(payload)
+        merged["session_id"] = session_id
+        merged["dismissed"] = list(merged.get("dismissed") or [])[-30:]
+        path = self.question_ideas_path(session_id)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return merged
+
+    @session_locked
+    def dismiss_question_idea(self, session_id: str, idea_id: str) -> dict:
+        state = self.read_question_ideas(session_id)
+        remaining = []
+        dismissed = list(state.get("dismissed") or [])
+        for item in state.get("ideas") or []:
+            if isinstance(item, dict) and item.get("id") == idea_id:
+                q = (item.get("question") or "").strip()
+                if q and q not in dismissed:
+                    dismissed.append(q)
+            else:
+                remaining.append(item)
+        state["ideas"] = remaining
+        state["dismissed"] = dismissed[-30:]
+        path = self.question_ideas_path(session_id)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return state
 
     @session_locked
     def append_question(self, session_id: str, payload: dict) -> dict:

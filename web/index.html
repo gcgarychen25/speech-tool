@@ -1201,14 +1201,206 @@
       gap: 10px;
       flex: 0 0 auto;
     }
-    .q-header h2 {
+    .q-tabs {
+      display: inline-flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 2.5px;
+      gap: 2px;
+    }
+    .q-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 4.5px 11px;
+      border-radius: 7px;
+      white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .q-tab:hover { color: var(--ink); }
+    .q-tab.active {
+      background: var(--surface-alt);
+      color: var(--ink);
+      box-shadow: var(--shadow-xs);
+    }
+    .q-tab-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: var(--radius-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1;
+    }
+    .q-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+
+    /* Question List (Ideas) panel */
+    .q-ideas-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      flex: 0 0 auto;
+    }
+    #proposeIdeasBtn {
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      border-radius: 9px;
+      padding: 6px 13px;
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 0.14s, transform 0.12s, opacity 0.14s;
+    }
+    :root[data-theme="dark"] #proposeIdeasBtn { color: #0d1612; }
+    #proposeIdeasBtn:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    #proposeIdeasBtn:active:not(:disabled) { transform: scale(0.97); }
+    #proposeIdeasBtn:disabled { opacity: 0.56; }
+
+    .q-auto-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      border-radius: var(--radius-pill);
+      padding: 4.5px 10px;
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .q-auto-pill:hover { color: var(--ink); border-color: var(--border-strong); }
+    .q-auto-pill input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+    .q-auto-pill.is-on {
+      background: var(--accent-soft);
+      border-color: var(--accent-tint);
+      color: var(--accent);
+    }
+
+    #ideasStatus {
+      margin: -4px 2px 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--muted);
+      flex: 0 0 auto;
+    }
+    #ideasStatus[data-state="loading"] { color: var(--accent); font-weight: 500; }
+    #ideasStatus[data-state="error"] { color: var(--rec); }
+
+    #ideasList {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+    .idea-card {
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 13px 14px 12px;
+      box-shadow: var(--shadow-xs);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s, transform 0.12s;
+      animation: fade-up 0.2s var(--ease);
+    }
+    .idea-card:hover {
+      background: var(--surface-raised);
+      border-color: var(--accent-tint);
+      box-shadow: var(--shadow-sm);
+    }
+    .idea-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .idea-tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.055em;
+      padding: 2px 7.5px;
+      border-radius: var(--radius-pill);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .idea-dismiss {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1;
+      display: grid;
+      place-items: center;
+      opacity: 0.55;
+      transition: opacity 0.12s, background 0.12s, color 0.12s;
+    }
+    .idea-card:hover .idea-dismiss { opacity: 1; }
+    .idea-dismiss:hover { background: var(--rec-soft); color: var(--rec); }
+    .idea-question {
       margin: 0;
       font-family: var(--font-display);
-      font-size: 17px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
+      font-size: 15.5px;
+      line-height: 1.5;
       color: var(--ink);
+      word-break: break-word;
     }
+    .idea-why {
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .idea-foot {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      margin-top: 2px;
+    }
+    .idea-use-link {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent);
+      opacity: 0.85;
+      transition: opacity 0.12s;
+    }
+    .idea-card:hover .idea-use-link { opacity: 1; }
     #questionMode {
       border: 1px solid var(--border);
       background: var(--surface);
@@ -2246,69 +2438,95 @@
               </div>
             </div>
 
-            <!-- RIGHT: CRAFT A QUESTION -->
+            <!-- RIGHT: CRAFT A QUESTION & QUESTION LIST -->
             <aside class="stage-question" id="questionCoach" aria-label="Craft a question">
               <div class="q-header">
-                <h2>Craft a question</h2>
+                <div class="q-tabs" role="tablist" aria-label="Question workspace">
+                  <button class="q-tab active" id="qTabCraft" type="button" role="tab" aria-selected="true">Craft</button>
+                  <button class="q-tab" id="qTabIdeas" type="button" role="tab" aria-selected="false">
+                    <span>Question List</span>
+                    <span class="q-tab-badge" id="qIdeasBadge" hidden>0</span>
+                  </button>
+                </div>
                 <select id="questionMode" aria-label="Question drafting mode">
                   <option value="polish">Mode: Polish</option>
                   <option value="explore">Mode: Explore</option>
                 </select>
               </div>
 
-              <div id="anchorChip" hidden>
-                <span id="anchorChipText"></span>
-                <button id="clearAnchorBtn" type="button" title="Clear anchored part" aria-label="Clear anchored part">×</button>
-              </div>
-
-              <div class="q-compose">
-                <textarea id="questionOut" placeholder="What's unclear? Dump your rough thought in English or Chinese…"></textarea>
-                <div class="q-compose-foot">
-                  <label class="q-context-pill" id="questionContextPill">
-                    <input type="checkbox" id="questionContext" />
-                    <span>Use lecture context</span>
-                  </label>
-                  <div class="q-compose-actions">
-                    <button class="branch-copy" id="useSelectedNote" type="button" hidden>Use selected note</button>
-                    <button class="branch-copy" id="copyQuestion" type="button" disabled hidden>Copy</button>
-                    <button class="branch-copy" id="stopQuestion" type="button" hidden>Stop</button>
-                    <button id="draftQuestion" type="button" title="Craft question (⌘Enter)">Polish wording</button>
-                  </div>
-                </div>
-              </div>
-
-              <p id="questionStatus" role="status" aria-live="polite">Dump a rough thought and press ⌘Enter, or click ? on any transcript block.</p>
-
-              <div class="q-cue-area">
-                <div class="q-empty-cue" id="questionEmptyHint">
-                  Your speakable question will appear here — ready to read out loud or refine with feedback below.
+              <div class="q-panel" id="qCraftPanel">
+                <div id="anchorChip" hidden>
+                  <span id="anchorChipText"></span>
+                  <button id="clearAnchorBtn" type="button" title="Clear anchored part" aria-label="Clear anchored part">×</button>
                 </div>
 
-                <div id="questionSuggestion" hidden>
-                  <div class="q-cue-head">
-                    <span id="suggestionLabel">Ready to ask out loud</span>
-                    <div class="q-cue-tools">
-                      <button class="q-cue-mini" id="useQuestion" type="button" title="Move into top input to edit manually">Edit above</button>
-                      <button class="q-cue-mini" id="copySuggestion" type="button">Copy</button>
+                <div class="q-compose">
+                  <textarea id="questionOut" placeholder="What's unclear? Dump your rough thought in English or Chinese…"></textarea>
+                  <div class="q-compose-foot">
+                    <label class="q-context-pill" id="questionContextPill">
+                      <input type="checkbox" id="questionContext" />
+                      <span>Use lecture context</span>
+                    </label>
+                    <div class="q-compose-actions">
+                      <button class="branch-copy" id="useSelectedNote" type="button" hidden>Use selected note</button>
+                      <button class="branch-copy" id="copyQuestion" type="button" disabled hidden>Copy</button>
+                      <button class="branch-copy" id="stopQuestion" type="button" hidden>Stop</button>
+                      <button id="draftQuestion" type="button" title="Craft question (⌘Enter)">Polish wording</button>
                     </div>
                   </div>
-                  <p id="suggestedQuestion"></p>
                 </div>
 
-                <div class="q-refine-bar">
-                  <input id="questionRefine" aria-label="Feedback to refine the question" placeholder="Refine with feedback… (shorter, more casual, focus on X)" autocomplete="off" />
-                  <button id="sendRefineBtn" type="button" title="Send feedback (Enter)" aria-label="Refine question">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M5 12h14"/>
-                      <path d="m12 5 7 7-7 7"/>
-                    </svg>
+                <p id="questionStatus" role="status" aria-live="polite">Dump a rough thought and press ⌘Enter, or click ? on any transcript block.</p>
+
+                <div class="q-cue-area">
+                  <div class="q-empty-cue" id="questionEmptyHint">
+                    Your speakable question will appear here — ready to read out loud or refine with feedback below.
+                  </div>
+
+                  <div id="questionSuggestion" hidden>
+                    <div class="q-cue-head">
+                      <span id="suggestionLabel">Ready to ask out loud</span>
+                      <div class="q-cue-tools">
+                        <button class="q-cue-mini" id="useQuestion" type="button" title="Move into top input to edit manually">Edit above</button>
+                        <button class="q-cue-mini" id="copySuggestion" type="button">Copy</button>
+                      </div>
+                    </div>
+                    <p id="suggestedQuestion"></p>
+                  </div>
+
+                  <div class="q-refine-bar">
+                    <input id="questionRefine" aria-label="Feedback to refine the question" placeholder="Refine with feedback… (shorter, casual, focus on X)" autocomplete="off" />
+                    <button id="sendRefineBtn" type="button" title="Send feedback (Enter)" aria-label="Refine question">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M5 12h14"/>
+                        <path d="m12 5 7 7-7 7"/>
+                      </svg>
+                    </button>
+                  </div>
+
+                  <details id="questionHistoryWrap" hidden>
+                    <summary id="questionHistorySummary">Earlier drafts</summary>
+                    <div id="questionHistoryList"></div>
+                  </details>
+                </div>
+              </div>
+
+              <div class="q-panel" id="qIdeasPanel" hidden>
+                <div class="q-ideas-bar">
+                  <button id="proposeIdeasBtn" type="button" title="Propose 3–4 sharp questions from the meeting transcript">
+                    <span id="proposeIdeasLabel">Propose questions</span>
                   </button>
+                  <label class="q-auto-pill" id="ideasAutoPill" title="Off by default to save LLM credits. When on, refreshes at most once every 5 minutes after 3+ new spoken segments.">
+                    <input type="checkbox" id="ideasAutoToggle" />
+                    <span>Auto · 5m</span>
+                  </label>
                 </div>
-
-                <details id="questionHistoryWrap" hidden>
-                  <summary id="questionHistorySummary">Earlier drafts</summary>
-                  <div id="questionHistoryList"></div>
-                </details>
+                <p id="ideasStatus" role="status" aria-live="polite">On-demand by default to save LLM credits.</p>
+                <div id="ideasList">
+                  <div class="q-empty-cue">
+                    Too many thoughts at once? Click <strong>Propose questions</strong> to get 3–4 sharp, speakable questions from what was just discussed.
+                  </div>
+                </div>
               </div>
             </aside>
           </div>
@@ -2412,6 +2630,6 @@
   <script src="/assets/recovery.js?v=1"></script>
   <script src="/assets/capture.js?v=3"></script>
   <script src="/assets/app.js?v=63"></script>
-  <script src="/assets/ui.js?v=4"></script>
+  <script src="/assets/ui.js?v=5"></script>
 </body>
 </html>

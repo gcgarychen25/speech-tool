@@ -102,6 +102,12 @@ class QuestionRequest(BaseModel):
     prior_question: str = ""
 
 
+class QuestionIdeasRequest(BaseModel):
+    force: bool = False
+    count: int = Field(default=4, ge=2, le=5)
+    trigger: Literal["manual", "auto"] = "manual"
+
+
 class SessionChunkView(BaseModel):
     id: str
     chunk_index: Optional[int]
@@ -1292,6 +1298,228 @@ def create_app(store: EventStore, pipeline: Pipeline | None = None) -> FastAPI:
                 "created_at": datetime.now(timezone.utc).isoformat(), "session_id": session_id})
         except FileNotFoundError:
             raise HTTPException(404, "Session not found")
+
+    def _session_speech_segments(session_id: str) -> list[str]:
+        segments: list[str] = []
+        for event in store.session_chunks(session_id):
+            raw = (store.read_raw_transcript(event.id) or "").strip()
+            if not raw or is_noise_transcript(raw, event.duration_seconds or 0):
+                continue
+            segments.append(raw)
+        return segments
+
+    def _ideas_response_view(session_id: str, state: dict, segments: list[str], *, cached: bool = False) -> dict:
+        import hashlib
+
+        full_text = "\n\n".join(segments)
+        current_hash = hashlib.sha1(full_text.encode("utf-8")).hexdigest()[:16] if full_text else ""
+        prev_chunks = int(state.get("chunk_count") or 0)
+        new_chunks = max(0, len(segments) - prev_chunks) if state.get("updated_at") else len(segments)
+        has_new = bool(full_text) and (current_hash != (state.get("transcript_hash") or ""))
+        return {
+            "session_id": session_id,
+            "ideas": list(state.get("ideas") or []),
+            "updated_at": state.get("updated_at"),
+            "model": state.get("model") or "",
+            "version": state.get("version") or "",
+            "chunk_count": prev_chunks,
+            "current_speech_chunks": len(segments),
+            "new_speech_chunks": new_chunks if has_new else 0,
+            "has_new_transcript": has_new,
+            "cached": cached,
+        }
+
+    @app.get("/api/sessions/{session_id}/question-ideas")
+    def get_session_question_ideas(session_id: str):
+        try:
+            store.get_session(session_id)
+        except FileNotFoundError:
+            raise HTTPException(404, "Session not found")
+        segments = _session_speech_segments(session_id)
+        state = store.read_question_ideas(session_id)
+        return _ideas_response_view(session_id, state, segments, cached=True)
+
+    @app.post("/api/sessions/{session_id}/question-ideas")
+    def propose_session_question_ideas(session_id: str, body: QuestionIdeasRequest):
+        from datetime import datetime, timezone
+        import hashlib
+
+        from speech_tool.question import propose_question_ideas
+
+        try:
+            session = store.get_session(session_id)
+        except FileNotFoundError:
+            raise HTTPException(404, "Session not found")
+        if session.privacy_scope == "private":
+            raise HTTPException(
+                400,
+                "Private (local only) is enabled for this session. Turn off Private to propose questions with AI.",
+            )
+        segments = _session_speech_segments(session_id)
+        if not segments:
+            raise HTTPException(
+                400,
+                "Wait until at least one spoken segment is transcribed first.",
+            )
+        full_text = "\n\n".join(segments)
+        transcript_hash = hashlib.sha1(full_text.encode("utf-8")).hexdigest()[:16]
+        cached_state = store.read_question_ideas(session_id)
+        if (
+            not body.force
+            and cached_state.get("ideas")
+            and cached_state.get("transcript_hash") == transcript_hash
+        ):
+            activity_log.record(
+                name="question_ideas_cache_hit",
+                kind="metric",
+                source="server",
+                level="info",
+                session_id=session_id,
+                meta={"trigger": body.trigger, "speech_chunks": len(segments)},
+            )
+            return _ideas_response_view(session_id, cached_state, segments, cached=True)
+
+        recent_segments = segments[-6:]
+        earlier_segments = segments[:-6]
+        recent_transcript = "\n\n".join(recent_segments)
+        earlier_transcript = "\n\n".join(earlier_segments)
+        existing_questions = [
+            str(item.get("question") or "")
+            for item in (cached_state.get("ideas") or [])
+            if isinstance(item, dict)
+        ]
+        dismissed_questions = list(cached_state.get("dismissed") or [])
+        request_id = str(uuid4())
+        started = time.monotonic()
+        logger = logging.getLogger("speech_tool.questions")
+        log_event(
+            logger,
+            logging.INFO,
+            "question ideas started",
+            stage="question_ideas",
+            session_id=session_id,
+            request_id=request_id,
+            trigger=body.trigger,
+            speech_chunks=len(segments),
+            result="started",
+        )
+        try:
+            result = propose_question_ideas(
+                recent_transcript,
+                earlier_transcript=earlier_transcript,
+                course=session.course or "",
+                existing_questions=existing_questions,
+                dismissed_questions=dismissed_questions,
+                polisher=pipe.polisher,
+                count=body.count,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:
+            log_event(
+                logger,
+                logging.ERROR,
+                "question ideas failed",
+                stage="question_ideas",
+                session_id=session_id,
+                request_id=request_id,
+                elapsed_s=time.monotonic() - started,
+                result="error",
+                error=str(exc),
+                exc_info=True,
+            )
+            raise HTTPException(502, f"Question proposal failed (reference {request_id})")
+        if result.version in {
+            "timeout",
+            "error",
+            "empty",
+            "provider_unavailable",
+            "model_unavailable",
+        } or not result.ideas:
+            log_event(
+                logger,
+                logging.WARNING,
+                f"question ideas {result.version}",
+                stage="question_ideas",
+                session_id=session_id,
+                request_id=request_id,
+                elapsed_s=time.monotonic() - started,
+                model=result.model,
+                result=result.version,
+                error=result.detail,
+            )
+            provider_down = result.version in {"provider_unavailable", "model_unavailable"}
+            raise HTTPException(
+                504 if result.version == "timeout" else 502,
+                (
+                    "Question helper is unavailable right now"
+                    if provider_down
+                    else (
+                        "AI took too long"
+                        if result.version == "timeout"
+                        else "AI did not return usable question ideas"
+                    )
+                )
+                + f" (reference {request_id})",
+            )
+        saved = store.write_question_ideas(
+            session_id,
+            {
+                "ideas": result.ideas,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "chunk_count": len(segments),
+                "transcript_hash": transcript_hash,
+                "model": result.model,
+                "version": result.version,
+            },
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        log_event(
+            logger,
+            logging.INFO,
+            "question ideas ready",
+            stage="question_ideas",
+            session_id=session_id,
+            request_id=request_id,
+            elapsed_s=time.monotonic() - started,
+            model=result.model,
+            count=len(result.ideas),
+            result="ok",
+        )
+        activity_log.record(
+            name="question_ideas_proposed",
+            kind="action",
+            source="server",
+            level="info",
+            session_id=session_id,
+            meta={
+                "trigger": body.trigger,
+                "force": bool(body.force),
+                "count": len(result.ideas),
+                "speech_chunks": len(segments),
+                "model": result.model,
+                "elapsed_ms": elapsed_ms,
+            },
+        )
+        return _ideas_response_view(session_id, saved, segments, cached=False)
+
+    @app.delete("/api/sessions/{session_id}/question-ideas/{idea_id}")
+    def dismiss_session_question_idea(session_id: str, idea_id: str):
+        try:
+            store.get_session(session_id)
+        except FileNotFoundError:
+            raise HTTPException(404, "Session not found")
+        updated = store.dismiss_question_idea(session_id, idea_id)
+        segments = _session_speech_segments(session_id)
+        activity_log.record(
+            name="question_idea_dismissed",
+            kind="action",
+            source="server",
+            level="info",
+            session_id=session_id,
+            meta={"remaining": len(updated.get("ideas") or [])},
+        )
+        return _ideas_response_view(session_id, updated, segments, cached=True)
 
     @app.delete("/api/sessions/{session_id}")
     def delete_session(session_id: str):
